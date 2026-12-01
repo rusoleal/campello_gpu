@@ -646,6 +646,14 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
     } else {
         desc.usage |= WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc | WGPUBufferUsage_QueryResolve;
     }
+    // Vertex and index buffers are also storage buffers, so software ray
+    // tracing can build acceleration structures from them and compute shaders
+    // can read meshes (a path tracer's normals and texture coordinates), as
+    // on the native backends, where any buffer can be read. (Map usages were
+    // dropped from them above.)
+    if (desc.usage & (WGPUBufferUsage_Vertex | WGPUBufferUsage_Index)) {
+        desc.usage |= WGPUBufferUsage_Storage;
+    }
     desc.mappedAtCreation = false;
 
     WGPUBuffer buffer = wgpuDeviceCreateBuffer(deviceData->device, &desc);

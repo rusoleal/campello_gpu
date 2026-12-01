@@ -479,6 +479,33 @@ TEST(RayQueries, BlasMatchesBruteForce) {
     EXPECT_EQ(compare(rig.trace(blas, shortRays), shortRays, nullptr, &cpu, 0, 0xFF), 0u);
 }
 
+// Meshes made for drawing (plain vertex and index buffers, no ray tracing
+// usage) build acceleration structures too, as on the native backends.
+TEST(RayQueries, VertexAndIndexBuffersBuildStructures) {
+    auto device = softwareRayTracingDevice();
+    if (!device) GTEST_SKIP() << "No software ray tracing device";
+    RayQueryRig rig(device);
+    ASSERT_TRUE(rig.ready());
+    const auto tris = randomTriangles(200, 0.3, 7);
+    const auto mesh = toMesh(tris, true);
+    GpuMesh g;
+    g.vertices = device->createBuffer(mesh.vertices.size() * 4, BufferUsage::vertex, const_cast<float*>(mesh.vertices.data()));
+    g.indices = device->createBuffer(mesh.indices.size() * 4, BufferUsage::index, const_cast<uint32_t*>(mesh.indices.data()));
+    ASSERT_NE(g.vertices, nullptr);
+    ASSERT_NE(g.indices, nullptr);
+    BottomLevelAccelerationStructureDescriptor desc{};
+    desc.geometries = {triangleGeometry(g, mesh)};
+    auto blas = device->createBottomLevelAccelerationStructure(desc);
+    ASSERT_NE(blas, nullptr);
+    build(device, blas, desc);
+    std::vector<CpuGeometry> cpu = {cpuTriangles(tris)};
+    const auto rays = cameraRays({0.0, 0.0, -4}, 1.2, 1.2, 32, 32);
+    uint32_t hits = 0;
+    EXPECT_EQ(compare(rig.trace(blas, rays), rays, nullptr, &cpu, 0, 0xFF, &hits), 0u);
+    EXPECT_GT(hits, 0u);
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
 TEST(RayQueries, TlasMatchesBruteForce) {
     auto device = softwareRayTracingDevice();
     if (!device) GTEST_SKIP() << "No software ray tracing device";
