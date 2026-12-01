@@ -4,6 +4,8 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-01
+
 ### Changed
 - **WebGPU: vertex and index buffers are also storage buffers.** Software ray tracing can then build acceleration structures from meshes made for drawing, and compute shaders can read them (a path tracer's normals and texture coordinates), as on the native backends, where any buffer can be read. Before, such geometry needed `BufferUsage::accelerationStructureInput` at creation. Map usages were already dropped from such buffers on WebGPU, so the extra usage is always allowed. Test: `RayQueries.VertexAndIndexBuffersBuildStructures`.
 
