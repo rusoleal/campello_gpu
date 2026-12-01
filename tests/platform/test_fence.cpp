@@ -57,3 +57,27 @@ TEST(Fence, DidFailIsFalseAfterSuccessfulSubmission) {
     EXPECT_FALSE(fence->didFail());
     EXPECT_TRUE(fence->failureReason().empty());
 }
+
+// A fence signals when its submission's work is done, not at the submit:
+// callers that limit the work in flight by it (e.g. a path tracer's
+// samples) would otherwise queue all of it at once.
+TEST(Fence, SignalsWhenTheWorkIsDone) {
+    auto device = tryCreateDevice();
+    if (!device) {
+        GTEST_SKIP() << "Device not available";
+    }
+    auto buffer = device->createBuffer(1 << 20, BufferUsage::storage);
+    ASSERT_NE(buffer, nullptr);
+    auto encoder = device->createCommandEncoder();
+    ASSERT_NE(encoder, nullptr);
+    encoder->clearBuffer(buffer, 0, 1 << 20);
+    auto fence = device->createFence();
+    ASSERT_NE(fence, nullptr);
+    device->submit(encoder->finish(), fence);
+#if defined(__EMSCRIPTEN__)
+    // (The queue's done callback can't run before the event loop does.)
+    EXPECT_FALSE(fence->isSignaled());
+#endif
+    EXPECT_TRUE(fence->wait());
+    EXPECT_TRUE(fence->isSignaled());
+}

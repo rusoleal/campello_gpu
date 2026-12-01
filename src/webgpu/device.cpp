@@ -1518,7 +1518,15 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     submit(commandBuffer);
     if (signalFence && signalFence->native) {
         auto* fenceHandle = static_cast<FenceHandle*>(signalFence->native);
-        fenceHandle->signaled.store(true);
+        auto state = fenceHandle->state;
+        state->signaled.store(false);
+        const uint64_t submit = ++state->submits;
+        auto* deviceData = static_cast<WebGPUDeviceData*>(native);
+        auto* result = newAsyncResult([state, submit](WGPUAsyncResult&) {
+            if (state->submits == submit) state->signaled.store(true);
+        });
+        wgpuQueueOnSubmittedWorkDone(deviceData->queue,
+                                     makeCallbackInfo<WGPUQueueWorkDoneCallbackInfo>(result));
     }
 }
 
@@ -1540,7 +1548,6 @@ void Device::waitForIdle() {
 
 std::shared_ptr<Fence> Device::createFence() {
     auto* handle = new FenceHandle();
-    handle->signaled.store(false);
     return std::shared_ptr<Fence>(new Fence(handle));
 }
 

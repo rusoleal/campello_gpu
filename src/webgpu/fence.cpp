@@ -1,5 +1,6 @@
 #include <campello_gpu/fence.hpp>
 #include "fence_handle.hpp"
+#include <emscripten.h>
 
 using namespace systems::leal::campello_gpu;
 
@@ -13,16 +14,22 @@ Fence::~Fence() {
 }
 
 bool Fence::wait(uint64_t timeoutNs) {
-    (void)timeoutNs;
     auto* handle = static_cast<FenceHandle*>(native);
-    // WebGPU does not expose CPU-writable fences in standard API.
-    // The fence is signaled immediately on submit.
-    return handle->signaled.load();
+    // The queue's done callback comes from the browser's event loop: yield
+    // to it (ASYNCIFY) until then or the timeout.
+    const double start = emscripten_get_now();
+    while (!handle->state->signaled.load()) {
+        if (timeoutNs != UINT64_MAX && (emscripten_get_now() - start) * 1e6 >= static_cast<double>(timeoutNs)) {
+            return false;
+        }
+        emscripten_sleep(1);
+    }
+    return true;
 }
 
 bool Fence::isSignaled() const {
     auto* handle = static_cast<FenceHandle*>(native);
-    return handle->signaled.load();
+    return handle->state->signaled.load();
 }
 
 bool Fence::didFail() const {
