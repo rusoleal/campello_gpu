@@ -4,6 +4,9 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **WebGPU: fences signal when the GPU is done, not at submit.** `Device::submit(commands, fence)` signaled the fence at once, so `Fence::wait()` never waited and `isSignaled()` was always true: code that limits its work in flight by fences queued all of it. A path tracer rendering an image queued every sample in one go, minutes of GPU work the browser can't interrupt, and the computer's whole screen froze behind it. The fence now signals from the queue's `onSubmittedWorkDone` callback, `wait()` yields to the browser (ASYNCIFY) until then or its timeout, and a fence not submitted yet is signaled, as on Metal. Test: `Fence.SignalsWhenTheWorkIsDone`.
+
 ## [0.39.0] - 2026-12-01
 
 ### Changed

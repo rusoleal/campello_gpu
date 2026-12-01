@@ -522,8 +522,16 @@ struct ComputePassEncoderHandle {
     WebGPUDeviceData* deviceData = nullptr;
 };
 
+// Signaled when the queue's work up to its last submit is done (the queue's
+// onSubmittedWorkDone callback, from the browser's event loop), as on Metal
+// signaled until first submitted. The state is shared with that callback,
+// which may outlive the Fence; `submits` lets only the last submit's signal.
+struct FenceState {
+    std::atomic<bool> signaled{true};
+    uint64_t submits = 0;
+};
 struct FenceHandle {
-    std::atomic<bool> signaled{false};
+    std::shared_ptr<FenceState> state = std::make_shared<FenceState>();
 };
 
 // Ray tracing pipelines are compute pipelines (src/webgpu/rt/rt_shader.cpp):
