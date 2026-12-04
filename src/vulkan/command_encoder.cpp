@@ -817,6 +817,39 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
     vkCmdCopyBuffer(data->commandBuffer, src->buffer, dst->buffer, 1, &region);
 }
 
+// bufferRowLength for a buffer<->image copy with rows of `bytesPerRow`
+// bytes: 0 (tightly packed) unless the rows are longer than the mip's
+// (padded rows, e.g. to WebGPU's and D3D12's 256-byte copy alignment); then
+// the row length in texels. Block-compressed formats count whole blocks: a
+// row of blocks is bytesPerRow / blockBytes blocks of blockWidth texels.
+// (Dividing by their average bits per texel, as for uncompressed formats,
+// read a tightly packed 64-texel ASTC/BC7 row of 256 bytes as 256 texels and
+// skewed every row.)
+static uint32_t bufferRowLengthFor(PixelFormat format, uint32_t mipWidth, uint64_t bytesPerRow)
+{
+    uint32_t rowLength = 0;
+    if (bytesPerRow > 0 && isCompressedFormat(format)) {
+        const auto block = getPixelFormatBlockDimensions(format);
+        const uint64_t blockBytes = getPixelFormatBlockBytes(format);
+        if (blockBytes > 0 && block.width > 0 && bytesPerRow % blockBytes == 0) {
+            const uint64_t rowTexels = bytesPerRow / blockBytes * block.width;
+            const uint64_t mipBlocksWide = (mipWidth + block.width - 1) / block.width * block.width;
+            if (rowTexels > mipBlocksWide) {
+                rowLength = static_cast<uint32_t>(rowTexels);
+            }
+        }
+    } else if (bytesPerRow > 0) {
+        const uint64_t texelBits = getPixelFormatSize(format);
+        if (texelBits >= 8 && texelBits % 8 == 0) {
+            const uint64_t texelBytes = texelBits / 8;
+            if (bytesPerRow % texelBytes == 0 && bytesPerRow / texelBytes > mipWidth) {
+                rowLength = static_cast<uint32_t>(bytesPerRow / texelBytes);
+            }
+        }
+    }
+    return rowLength;
+}
+
 void CommandEncoder::copyBufferToTexture(
     std::shared_ptr<Buffer>  source,
     uint64_t                 sourceOffset,
@@ -861,33 +894,7 @@ void CommandEncoder::copyBufferToTexture(
     uint32_t mipWidth  = std::max(1u, texH->width  >> mipLevel);
     uint32_t mipHeight = std::max(1u, texH->height >> mipLevel);
 
-    // bufferRowLength=0 / bufferImageHeight=0 → tightly packed. Rows longer
-    // than the mip's (padded source rows, e.g. to WebGPU's 256-byte copy
-    // alignment) set bufferRowLength, in texels. Block-compressed formats
-    // count whole blocks: a row of blocks is bytesPerRow / blockBytes blocks
-    // of blockWidth texels. (Dividing by their average bits per texel, as for
-    // uncompressed formats, read a tightly packed 64-texel ASTC/BC7 row of
-    // 256 bytes as 256 texels and skewed every row.)
-    uint32_t rowLength = 0;
-    if (bytesPerRow > 0 && isCompressedFormat(texH->pixelFormat)) {
-        const auto block = getPixelFormatBlockDimensions(texH->pixelFormat);
-        const uint64_t blockBytes = getPixelFormatBlockBytes(texH->pixelFormat);
-        if (blockBytes > 0 && block.width > 0 && bytesPerRow % blockBytes == 0) {
-            const uint64_t rowTexels = bytesPerRow / blockBytes * block.width;
-            const uint64_t mipBlocksWide = (mipWidth + block.width - 1) / block.width * block.width;
-            if (rowTexels > mipBlocksWide) {
-                rowLength = static_cast<uint32_t>(rowTexels);
-            }
-        }
-    } else if (bytesPerRow > 0) {
-        const uint64_t texelBits = getPixelFormatSize(texH->pixelFormat);
-        if (texelBits >= 8 && texelBits % 8 == 0) {
-            const uint64_t texelBytes = texelBits / 8;
-            if (bytesPerRow % texelBytes == 0 && bytesPerRow / texelBytes > mipWidth) {
-                rowLength = static_cast<uint32_t>(bytesPerRow / texelBytes);
-            }
-        }
-    }
+    const uint32_t rowLength = bufferRowLengthFor(texH->pixelFormat, mipWidth, bytesPerRow);
     VkBufferImageCopy region{};
     region.bufferOffset                    = sourceOffset;
     region.bufferRowLength                 = rowLength;
@@ -922,7 +929,7 @@ void CommandEncoder::copyTextureToBuffer(
     uint32_t arrayLayer,
     std::shared_ptr<Buffer> destination,
     uint64_t destinationOffset,
-    uint64_t /*bytesPerRow*/)
+    uint64_t bytesPerRow)
 {
     if (!source || !destination) return;
     auto data = (CommandEncoderHandle *)this->native;
@@ -948,10 +955,12 @@ void CommandEncoder::copyTextureToBuffer(
     uint32_t mipWidth  = std::max(1u, texH->width  >> mipLevel);
     uint32_t mipHeight = std::max(1u, texH->height >> mipLevel);
 
-    // bufferRowLength=0 / bufferImageHeight=0 → tightly packed.
+    // Rows of bytesPerRow bytes, as on the other backends (it used to be
+    // ignored: rows were always tightly packed here, so a caller padding
+    // them to WebGPU's 256-byte alignment got skewed rows on Vulkan only).
     VkBufferImageCopy region{};
     region.bufferOffset                    = destinationOffset;
-    region.bufferRowLength                 = 0;
+    region.bufferRowLength                 = bufferRowLengthFor(texH->pixelFormat, mipWidth, bytesPerRow);
     region.bufferImageHeight               = 0;
     region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
     region.imageSubresource.mipLevel       = mipLevel;

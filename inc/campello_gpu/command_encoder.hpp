@@ -136,7 +136,11 @@ namespace systems::leal::campello_gpu
          * @param arrayLayer    Array layer (for array textures) or depth slice (for 3D) to copy.
          * @param destination   Destination buffer.
          * @param destinationOffset Byte offset within the destination buffer.
-         * @param bytesPerRow   Number of bytes per row in the destination buffer (row pitch).
+         * @param bytesPerRow   Number of bytes per row in the destination buffer
+         *                      (row pitch), at least the row's own size. Rows
+         *                      are laid out this far apart on every backend.
+         *                      Use a multiple of 256: WebGPU and Direct3D 12
+         *                      require it.
          */
         void copyTextureToBuffer(
             std::shared_ptr<Texture> source,
