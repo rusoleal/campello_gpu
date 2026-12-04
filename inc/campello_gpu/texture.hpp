@@ -146,6 +146,23 @@ namespace systems::leal::campello_gpu
         TextureType getDimension();
         /** @brief Returns the pixel format of the texture. */
         PixelFormat getFormat();
+
+        /**
+         * @brief The native texture, for interop (see the "Native handles"
+         * section of `Device`). Borrowed: valid while this `Texture` lives.
+         *
+         * A `uint64_t`, not a pointer, because a `VkImage` is a 64-bit
+         * integer on 32-bit platforms. Pointers convert with
+         * `reinterpret_cast<T*>(static_cast<uintptr_t>(handle))`.
+         *
+         * | Backend | Type |
+         * |---|---|
+         * | Metal | `MTL::Texture*` (metal-cpp; `id<MTLTexture>` via `(__bridge id<MTLTexture>)`) |
+         * | Vulkan | `VkImage` |
+         * | Direct3D 12 | `ID3D12Resource*` |
+         * | WebGPU | `WGPUTexture` |
+         */
+        uint64_t getNativeHandle();
         /** @brief Returns the width of the texture in texels. */
         uint32_t    getWidth();
         /** @brief Returns the height of the texture in texels. */

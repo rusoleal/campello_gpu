@@ -46,6 +46,7 @@ set(WEBGPU_PLATFORM_TEST_SOURCES
     ../platform/test_raytracing.cpp
     ../platform/test_ray_queries.cpp
     ../platform/test_external_image.cpp
+    ../platform/test_native_handles.cpp
     ../platform/test_frame_ring.cpp
     ../platform/test_sampler.cpp
     ../platform/test_bind_group.cpp

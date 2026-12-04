@@ -410,6 +410,9 @@
 
 ## Missing implementations — DirectX/Windows
 
+- [ ] Compile and run `tests/platform/test_native_handles.cpp` on Windows (the Direct3D 12 `getBackend()` / `getNativeHandle()` / `getNativeQueueHandle()` / `Texture::getNativeHandle()` getters were written on macOS, uncompiled)
+- [ ] Shareable textures for Spout: `TextureUsage::shared` (a texture on a shared heap) and `Texture::exportSharedHandle()` (an NT handle from `ID3D12Device::CreateSharedHandle`). Check first whether the current Spout SDK opens a D3D12 shared texture directly or needs D3D11On12. See campello_widgets `OFFSCREEN_OUTPUTS_PROPOSAL.md` item 2.
+
 - [x] Rewrite `src/directx/device.cpp` to match the current `device.hpp` API (replace all stale method signatures)
 - [x] `Device::getAdapters()` — D3D12 DXGI adapter enumeration (GPU preference ordering)
 - [x] `Device::createDevice()` — D3D12 device + command queue + descriptor heaps + fence

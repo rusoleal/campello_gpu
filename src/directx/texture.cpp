@@ -304,6 +304,10 @@ TextureType Texture::getDimension() {
     if (!native) return TextureType::tt2d;
     return static_cast<TextureHandle*>(native)->dimension;
 }
+uint64_t Texture::getNativeHandle() {
+    return native ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<TextureHandle*>(native)->resource)) : 0;
+}
+
 PixelFormat Texture::getFormat() {
     if (!native) return PixelFormat::invalid;
     return static_cast<TextureHandle*>(native)->format;

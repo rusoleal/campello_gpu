@@ -636,6 +636,18 @@ std::string Device::getName() {
     return s;
 }
 
+Backend Device::getBackend() {
+    return Backend::directx12;
+}
+
+void* Device::getNativeHandle() {
+    return native ? static_cast<void*>(static_cast<DeviceData*>(native)->device) : nullptr;
+}
+
+void* Device::getNativeQueueHandle() {
+    return native ? static_cast<void*>(static_cast<DeviceData*>(native)->queue) : nullptr;
+}
+
 std::set<Feature> Device::getFeatures() {
     auto* d = static_cast<DeviceData*>(native);
     std::set<Feature> features;

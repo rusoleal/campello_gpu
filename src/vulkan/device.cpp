@@ -1942,6 +1942,18 @@ std::string Device::getName()
     return props.deviceName;
 }
 
+Backend Device::getBackend() {
+    return Backend::vulkan;
+}
+
+void* Device::getNativeHandle() {
+    return native ? static_cast<void*>(static_cast<DeviceData *>(native)->device) : nullptr;
+}
+
+void* Device::getNativeQueueHandle() {
+    return native ? static_cast<void*>(static_cast<DeviceData *>(native)->graphicsQueue) : nullptr;
+}
+
 std::set<Feature> Device::getFeatures()
 {
     auto deviceData = (DeviceData *)this->native;

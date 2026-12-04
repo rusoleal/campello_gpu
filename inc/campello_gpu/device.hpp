@@ -33,6 +33,7 @@
 #include <campello_gpu/constants/texture_usage.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
 #include <campello_gpu/constants/feature.hpp>
+#include <campello_gpu/constants/backend.hpp>
 #include <campello_gpu/metrics.hpp>
 #include <campello_gpu/fence.hpp>
 #include <campello_gpu/surface.hpp>
@@ -105,6 +106,49 @@ namespace systems::leal::campello_gpu
          * @return Set of `Feature` enum values available on this device.
          */
         std::set<Feature> getFeatures();
+
+        // ------------------------------------------------------------------
+        // Native handles (interop)
+        // ------------------------------------------------------------------
+        //
+        // An escape hatch for handing campello_gpu objects to other APIs in
+        // the same process: texture sharing (Syphon), video encoders, other
+        // renderers. The handles are borrowed: campello_gpu keeps ownership,
+        // they are not retained, and they are valid while this object lives.
+        // Work recorded through them is invisible to campello_gpu's own state
+        // tracking (Vulkan image layouts, Direct3D 12 resource states): order
+        // it on the queue below, after the campello_gpu submission it depends
+        // on, and leave resources as you found them.
+
+        /** @brief The graphics API this device runs on. */
+        Backend getBackend();
+
+        /**
+         * @brief The native device.
+         *
+         * | Backend | Type |
+         * |---|---|
+         * | Metal | `MTL::Device*` (metal-cpp; `id<MTLDevice>` via `(__bridge id<MTLDevice>)`) |
+         * | Vulkan | `VkDevice` |
+         * | Direct3D 12 | `ID3D12Device*` |
+         * | WebGPU | `WGPUDevice` (same as `getNativeWGPUDevice()`) |
+         */
+        void *getNativeHandle();
+
+        /**
+         * @brief The native queue every `submit()` goes to.
+         *
+         * Work submitted here runs after the campello_gpu work submitted
+         * before it.
+         *
+         * | Backend | Type |
+         * |---|---|
+         * | Metal | `MTL::CommandQueue*` (`id<MTLCommandQueue>`) |
+         * | Vulkan | `VkQueue` (the graphics queue) |
+         * | Direct3D 12 | `ID3D12CommandQueue*` (the direct queue) |
+         * | WebGPU | `WGPUQueue` |
+         */
+        void *getNativeQueueHandle();
 
         /**
          * @brief Queries the hardware-supported cooperative-matrix tile
