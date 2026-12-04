@@ -125,11 +125,19 @@ namespace systems::leal::campello_gpu
         bool download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length);
 
         /**
-         * @brief Asynchronously downloads texture pixel data to CPU memory.
+         * @brief Downloads texture pixel data to CPU memory, with a callback.
          *
-         * Non-blocking. The callback is invoked on the main thread when the
-         * download completes. On WebGPU/WASM, this avoids `emscripten_sleep`
-         * polling and is safe to call from the browser main thread.
+         * Non-blocking only on WebGPU, where the callback comes from the
+         * browser's event loop (no `emscripten_sleep`). On Metal, Vulkan and
+         * Direct3D 12 it calls `download()`, which waits for the GPU, then
+         * the callback, before returning.
+         *
+         * To read frames back without ever waiting (video, streaming), record
+         * `CommandEncoder::copyTextureToBuffer()` into a `BufferUsage::mapRead`
+         * buffer in the same submission as the drawing, submit with a
+         * `Fence`, and once `Fence::isSignaled()` call
+         * `Buffer::downloadAsync()` on that buffer: on Metal and Vulkan it is
+         * then a plain copy from mapped memory.
          *
          * @param mipLevel   Mip level to download.
          * @param arrayLayer Array layer (for array textures) or depth slice (for 3D) to download.
