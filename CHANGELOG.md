@@ -4,6 +4,9 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Native handles, for interop with other APIs in the same process** (texture sharing such as Syphon, video encoders, other renderers). `Device::getBackend()` returns the new `Backend` enum (`metal`, `vulkan`, `directx12`, `webgpu`). `Device::getNativeHandle()` and `Device::getNativeQueueHandle()` return the native device and the queue every `submit()` goes to (`MTL::Device*` / `MTL::CommandQueue*`, `VkDevice` / `VkQueue`, `ID3D12Device*` / `ID3D12CommandQueue*`, `WGPUDevice` / `WGPUQueue`). `Texture::getNativeHandle()` returns the native texture (`MTL::Texture*`, `VkImage`, `ID3D12Resource*`, `WGPUTexture`) as a `uint64_t`, because a `VkImage` is a 64-bit integer on 32-bit platforms. All are borrowed: campello_gpu keeps ownership. Verified on Metal (macOS), WebGPU (headless Chrome) and Vulkan (Android, Adreno 618); the Direct3D 12 getters are written but not yet compiled.
+
 ## [0.39.1] - 2026-12-01
 
 ### Fixed

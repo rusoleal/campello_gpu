@@ -351,6 +351,18 @@ std::string Device::getName() {
     return name.empty() ? "WebGPU Device" : name;
 }
 
+Backend Device::getBackend() {
+    return Backend::webgpu;
+}
+
+void* Device::getNativeHandle() {
+    return native ? static_cast<void*>(static_cast<WebGPUDeviceData*>(native)->device) : nullptr;
+}
+
+void* Device::getNativeQueueHandle() {
+    return native ? static_cast<void*>(static_cast<WebGPUDeviceData*>(native)->queue) : nullptr;
+}
+
 std::set<Feature> Device::getFeatures() {
     auto* deviceData = static_cast<WebGPUDeviceData*>(native);
     WGPUDevice device = deviceData->device;

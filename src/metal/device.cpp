@@ -243,6 +243,18 @@ std::string Device::getName() {
     return static_cast<MetalDeviceData *>(native)->device->name()->utf8String();
 }
 
+Backend Device::getBackend() {
+    return Backend::metal;
+}
+
+void* Device::getNativeHandle() {
+    return native ? static_cast<void*>(static_cast<MetalDeviceData *>(native)->device) : nullptr;
+}
+
+void* Device::getNativeQueueHandle() {
+    return native ? static_cast<void*>(static_cast<MetalDeviceData *>(native)->commandQueue) : nullptr;
+}
+
 std::set<Feature> Device::getFeatures() {
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;

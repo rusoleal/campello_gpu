@@ -268,6 +268,10 @@ TextureType Texture::getDimension() {
     return handle->textureType;
 }
 
+uint64_t Texture::getNativeHandle() {
+    return native ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<TextureHandle*>(native)->texture)) : 0;
+}
+
 PixelFormat Texture::getFormat() {
     auto* handle = static_cast<TextureHandle*>(native);
     return handle->pixelFormat;

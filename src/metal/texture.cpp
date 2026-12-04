@@ -25,6 +25,10 @@ Texture::~Texture() {
     }
 }
 
+uint64_t Texture::getNativeHandle() {
+    return native ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(((MetalTextureHandle *)native)->texture)) : 0;
+}
+
 PixelFormat Texture::getFormat() {
     return (PixelFormat)((MetalTextureHandle *)native)->texture->pixelFormat();
 }
