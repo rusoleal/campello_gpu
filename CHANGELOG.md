@@ -4,6 +4,9 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Windows: the pixel format helpers were not in the library.** `windows.cmake` did not compile `src/pi/pixel_format.cpp`, so `getPixelFormatSize()`, `getPixelFormatBlockBytes()`, `getPixelFormatBlockDimensions()`, `isCompressedFormat()` and `pixelFormatToString()` failed to link for anyone calling them on Windows (campello_widgets' `OffscreenWindow` readback). The universal tests compile that file themselves, which is why CI didn't notice.
+
 ## [0.40.0] - 2026-12-04
 
 ### Added

@@ -23,6 +23,7 @@ add_library(${PROJECT_NAME} SHARED
     src/directx/acceleration_structure.cpp
     src/directx/ray_tracing_pipeline.cpp
     src/directx/ray_tracing_pass_encoder.cpp
+    src/pi/pixel_format.cpp
     src/pi/utils.cpp
     src/pi/temporal_upscaler_unsupported.cpp
     src/pi/external_image_unsupported.cpp
