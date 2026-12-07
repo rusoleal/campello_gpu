@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 
-project(campello_gpu VERSION 0.40.2)
+project(campello_gpu VERSION 0.40.3)
 
 set(CMAKE_CXX_STANDARD 20)
 
