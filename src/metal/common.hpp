@@ -67,8 +67,15 @@ struct MetalFenceData {
     mutable std::mutex mutex;
     std::condition_variable cv;
 
+    // Under the mutex: wait() checks `signaled` and goes to sleep holding it,
+    // so a signal between the two would otherwise find nobody waiting yet
+    // and its notify would be lost -- the waiter would then sleep forever
+    // (or until its timeout) on a fence that's already signaled.
     void signal() {
-        signaled.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            signaled.store(true, std::memory_order_release);
+        }
         cv.notify_all();
     }
 };
