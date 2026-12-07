@@ -35,7 +35,10 @@ bool Buffer::upload(uint64_t offset, uint64_t size, void *data) {
     uint8_t *dst = (uint8_t *)(handle->buffer->contents());
     memcpy(dst+offset,data, size);
 
-    handle->buffer->didModifyRange(NS::Range::Make(offset, size));
+    // Only managed buffers (macOS) keep a GPU copy to tell about the change;
+    // Metal aborts on didModifyRange: for shared ones, the only kind on iOS.
+    if (handle->buffer->storageMode() == MTL::StorageModeManaged)
+        handle->buffer->didModifyRange(NS::Range::Make(offset, size));
     return true;
 }
 
