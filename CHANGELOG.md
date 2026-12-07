@@ -4,6 +4,8 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.40.2] - 2026-12-07
+
 ### Fixed
 - **Metal: `Fence::wait()` could sleep forever on a fence that was already signaled.** The completion handler set the flag and notified without holding the fence's mutex, so a GPU finishing between `wait()` checking the flag and going to sleep woke nobody: a wait without a timeout never returned, one with a timeout ran it out. It showed as rare hangs in apps that wait on readback fences (campello_widgets' `OffscreenWindow::pollPixels`). `signal()` now sets the flag under the mutex. Test: `Fence.AWaitStartingAsTheWorkFinishesStillWakes` (thousands of submissions, each wait starting at a random point near the GPU's completion time); before the fix it failed every run within a few hundred submissions.
 
