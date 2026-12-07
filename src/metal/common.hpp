@@ -1,5 +1,6 @@
 #pragma once
 
+#include <TargetConditionals.h>
 #include "Metal.hpp"
 #include <atomic>
 #include <cstdint>
@@ -181,9 +182,21 @@ struct MetalDeviceData {
 // Releases MetalDeviceData::externalImageConverter (external_image.mm).
 void destroyMetalExternalImageConverter(MetalDeviceData *d);
 
+// Whether the device has MTLPixelFormatDepth24Unorm_Stencil8. Only macOS has
+// the format, and the query: on iOS, iPadOS, tvOS and visionOS the device
+// doesn't answer -isDepth24Stencil8PixelFormatSupported and the app dies
+// with an unrecognized selector.
+inline bool supportsDepth24Stencil8(MTL::Device *device) {
+#if TARGET_OS_OSX
+    return device && device->depth24Stencil8PixelFormatSupported();
+#else
+    (void)device;
+    return false;
+#endif
+}
+
 inline MTL::PixelFormat toMTLPixelFormat(MTL::Device *device, PixelFormat format) {
-    if (format == PixelFormat::depth24plus_stencil8 &&
-        device && !device->depth24Stencil8PixelFormatSupported()) {
+    if (format == PixelFormat::depth24plus_stencil8 && device && !supportsDepth24Stencil8(device)) {
         return MTL::PixelFormatDepth32Float_Stencil8;
     }
     return (MTL::PixelFormat)format;

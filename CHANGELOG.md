@@ -4,6 +4,12 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Metal on iOS: apps died at device creation and at their first buffer upload.** Two macOS-only Metal calls ran on every Apple platform:
+  - `-isDepth24Stencil8PixelFormatSupported` (device and adapter features, and the depth24plus_stencil8 format mapping): iOS devices don't answer it, so creating a device threw an unrecognized selector. Only macOS has the format; elsewhere it is now reported unsupported without asking (`supportsDepth24Stencil8()`).
+  - `-didModifyRange:` after `Buffer::upload()`: it's for managed buffers only, and Metal aborts on it for shared ones, the only kind on iOS. Now only called for managed buffers.
+  - Found running campello_fui's render-parity harness on an iPad (A10). macOS is unchanged.
+
 ## [0.40.2] - 2026-12-07
 
 ### Fixed

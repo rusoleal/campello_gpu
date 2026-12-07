@@ -276,10 +276,8 @@ std::set<Feature> Device::getFeatures() {
         toReturn.insert(Feature::astcTextureCompression);
         toReturn.insert(Feature::etc2TextureCompression);
     }
-    if (__builtin_available(macOS 10.11, *)) {
-        if (dev->depth24Stencil8PixelFormatSupported())
-            toReturn.insert(Feature::depth24Stencil8PixelFormat);
-    }
+    if (supportsDepth24Stencil8(dev))
+        toReturn.insert(Feature::depth24Stencil8PixelFormat);
 
     // See Adapter::getFeatures() in src/metal/adapter.cpp for why these two are
     // unconditional/family-gated the way they are.
