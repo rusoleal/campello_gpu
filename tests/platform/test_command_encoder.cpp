@@ -11,6 +11,7 @@
 #include <campello_gpu/buffer.hpp>
 #include <campello_gpu/texture.hpp>
 #include <campello_gpu/query_set.hpp>
+#include <campello_gpu/validation_diagnostics.hpp>
 #include <campello_gpu/constants/buffer_usage.hpp>
 #include <campello_gpu/constants/texture_usage.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
@@ -456,6 +457,61 @@ TEST(CommandEncoder, GenerateMipmapsFillsEveryFaceOfACube) {
         uint8_t pixel[4] = {};
         ASSERT_TRUE(tex->download(MIP_LEVELS - 1, face, pixel, sizeof(pixel))) << "face " << face;
         for (int c = 0; c < 4; ++c) EXPECT_NEAR(pixel[c], colours[face][c], 1) << "face " << face << " channel " << c;
+    }
+}
+
+// The faces copied and their mips generated in one command buffer, as
+// campello_renderer builds an environment cube. D3D12's copies declared the
+// render target (created in RENDER_TARGET) to be in COMMON and left the
+// tracked state stale, so generateMipmaps() started from the wrong state.
+TEST(CommandEncoder, GenerateMipmapsAfterCopiesInOneCommandBuffer) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+
+    constexpr uint32_t W = 8, MIP_LEVELS = 4;
+    constexpr uint64_t PITCH = 256;      // WebGPU's row alignment for copies
+    constexpr uint64_t FACE = PITCH * W; // a multiple of 512, D3D12's placement alignment
+    const uint8_t colours[6][4] = {{255, 0, 0, 255}, {0, 255, 0, 255},   {0, 0, 255, 255},
+                                   {255, 255, 0, 255}, {255, 255, 255, 255}, {0, 255, 255, 255}};
+
+    auto tex = device->createTexture(
+        TextureType::ttCube, PixelFormat::rgba8unorm, W, W, 1, MIP_LEVELS, 1,
+        static_cast<TextureUsage>(static_cast<uint32_t>(TextureUsage::textureBinding) |
+                                  static_cast<uint32_t>(TextureUsage::copyDst) |
+                                  static_cast<uint32_t>(TextureUsage::copySrc) |
+                                  static_cast<uint32_t>(TextureUsage::renderTarget)));
+    ASSERT_NE(tex, nullptr);
+
+    std::vector<uint8_t> faces(6 * FACE, 0);
+    for (uint32_t face = 0; face < 6; ++face)
+        for (uint32_t y = 0; y < W; ++y)
+            for (uint32_t x = 0; x < W; ++x)
+                std::memcpy(faces.data() + face * FACE + y * PITCH + x * 4, colours[face], 4);
+    auto staging = device->createBuffer(faces.size(), BufferUsage::copySrc);
+    ASSERT_NE(staging, nullptr);
+    staging->upload(0, faces.size(), faces.data());
+
+    // Earlier work's messages out first (they're read at each submit()).
+    device->submit(device->createCommandEncoder()->finish());
+    device->waitForIdle();
+    resetValidationErrorCount();
+
+    auto encoder = device->createCommandEncoder();
+    ASSERT_NE(encoder, nullptr);
+    for (uint32_t face = 0; face < 6; ++face) encoder->copyBufferToTexture(staging, face * FACE, PITCH, tex, 0, face);
+    EXPECT_TRUE(encoder->generateMipmaps(tex));
+    device->submit(encoder->finish());
+    device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u) << "validation errors (the D3D12 debug layer's barrier states)";
+
+    for (uint32_t face = 0; face < 6; ++face) {
+        for (uint32_t mip : {0u, MIP_LEVELS - 1}) {
+            const uint32_t size = W >> mip;
+            std::vector<uint8_t> pixels(size * size * 4);
+            ASSERT_TRUE(tex->download(mip, face, pixels.data(), pixels.size())) << "face " << face << " mip " << mip;
+            for (int c = 0; c < 4; ++c)
+                EXPECT_NEAR(pixels[c], colours[face][c], 1) << "face " << face << " mip " << mip << " channel " << c;
+        }
     }
 }
 

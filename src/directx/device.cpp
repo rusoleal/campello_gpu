@@ -42,6 +42,16 @@
 
 using namespace systems::leal::campello_gpu;
 
+// Backs validationErrorCount()/resetValidationErrorCount(): the debug
+// layer's ERROR and CORRUPTION messages, counted as drainDebugMessages()
+// reads them (debug builds; release builds have no debug layer: 0).
+static std::atomic<uint64_t> g_validationErrorCount{0};
+
+namespace systems::leal::campello_gpu {
+    uint64_t validationErrorCount() { return g_validationErrorCount.load(std::memory_order_relaxed); }
+    void resetValidationErrorCount() { g_validationErrorCount.store(0, std::memory_order_relaxed); }
+}
+
 #ifdef _DEBUG
 // Drains and prints every pending D3D12 debug-layer message (see
 // DeviceData::infoQueue's doc comment for why this polls instead of using
@@ -59,8 +69,11 @@ static void drainDebugMessages(DeviceData* d) {
         if (len == 0) continue;
         std::vector<uint8_t> buf(len);
         auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
-        if (SUCCEEDED(d->infoQueue->GetMessage(i, msg, &len)))
+        if (SUCCEEDED(d->infoQueue->GetMessage(i, msg, &len))) {
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR || msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)
+                g_validationErrorCount.fetch_add(1, std::memory_order_relaxed);
             std::cerr << "[D3D12 debug layer] " << msg->pDescription << std::endl;
+        }
     }
     d->infoQueue->ClearStoredMessages();
 }
