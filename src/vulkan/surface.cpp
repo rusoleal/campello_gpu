@@ -84,6 +84,17 @@ VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
 }
 
 void destroySwapchainObjects(SurfaceData *s, bool destroySwapchain) {
+    // Front-buffer back image and copy commands (the pool frees the buffers).
+    if (s->copyPool)   vkDestroyCommandPool(s->device, s->copyPool, nullptr);
+    if (s->backView)   vkDestroyImageView(s->device, s->backView, nullptr);
+    if (s->backImage)  vkDestroyImage(s->device, s->backImage, nullptr);
+    if (s->backMemory) vkFreeMemory(s->device, s->backMemory, nullptr);
+    s->copyPool   = VK_NULL_HANDLE;
+    s->backView   = VK_NULL_HANDLE;
+    s->backImage  = VK_NULL_HANDLE;
+    s->backMemory = VK_NULL_HANDLE;
+    s->copyCmds[0] = s->copyCmds[1] = VK_NULL_HANDLE;
+
     for (auto v : s->views)          vkDestroyImageView(s->device, v, nullptr);
     for (auto sem : s->renderFinished) vkDestroySemaphore(s->device, sem, nullptr);
     s->views.clear();
@@ -109,6 +120,9 @@ void destroySwapchainObjects(SurfaceData *s, bool destroySwapchain) {
 // "only on resize/out-of-date" cost the legacy recreateSwapchain() pays with
 // vkDeviceWaitIdle. Recreating the acquire semaphores also discards the
 // signal of an abandoned acquisition, which could otherwise never be waited.
+bool supportsSharedDemandRefresh(DeviceData *dd, VkSurfaceKHR surface);
+bool buildFrontBufferCopy(SurfaceData *s);
+
 bool buildSwapchainImpl(SurfaceData *s) {
     DeviceData *dd = s->deviceData;
     {
@@ -117,6 +131,8 @@ bool buildSwapchainImpl(SurfaceData *s) {
     }
     s->acquired = false;
     s->acquiredView.reset();
+    s->sharedPresent      = false;
+    s->sharedTransitioned = false;
 
     VkSurfaceCapabilitiesKHR caps{};
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dd->physicalDevice, s->surface, &caps) != VK_SUCCESS)
@@ -177,6 +193,14 @@ bool buildSwapchainImpl(SurfaceData *s) {
         if (caps.supportedCompositeAlpha & flag) { sci.compositeAlpha = flag; break; }
     }
     sci.presentMode  = choosePresentMode(dd->physicalDevice, s->surface, VK_PRESENT_MODE_MAILBOX_KHR);
+    const bool shared = s->frontBufferRequested && supportsSharedDemandRefresh(dd, s->surface);
+    if (shared) {
+        // One image, shared with the display, written only by the copy from
+        // the back image (see SurfaceData).
+        sci.presentMode   = VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR;
+        sci.minImageCount = 1;
+        sci.imageUsage    = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
     sci.clipped      = VK_TRUE;
     sci.oldSwapchain = oldSwapchain;
 
@@ -186,6 +210,7 @@ bool buildSwapchainImpl(SurfaceData *s) {
     s->swapchain = VK_NULL_HANDLE;
     if (r != VK_SUCCESS) return false;
     s->swapchain = swapchain;
+    s->sharedPresent = shared;
 
     uint32_t imageCount = 0;
     vkGetSwapchainImagesKHR(s->device, swapchain, &imageCount, nullptr);
@@ -204,7 +229,8 @@ bool buildSwapchainImpl(SurfaceData *s) {
         vi.components       = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                                VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(s->device, &vi, nullptr, &s->views[i]) != VK_SUCCESS) return false;
+        // A front-buffered (shared) image is only a copy destination: no view.
+        if (!shared && vkCreateImageView(s->device, &vi, nullptr, &s->views[i]) != VK_SUCCESS) return false;
         if (vkCreateSemaphore(s->device, &semInfo, nullptr, &s->renderFinished[i]) != VK_SUCCESS) return false;
     }
 
@@ -218,7 +244,134 @@ bool buildSwapchainImpl(SurfaceData *s) {
         }
     }
     s->nextSlot = 0;
+    if (shared && !buildFrontBufferCopy(s)) return false;
     return true;
+}
+
+// Front-buffer mode: the back image frames are drawn into, and the two
+// prerecorded command buffers that copy it into the shared image (see
+// SurfaceData). Caller holds s->mutex, after the swapchain was built.
+bool buildFrontBufferCopy(SurfaceData *s) {
+    DeviceData *dd = s->deviceData;
+    const VkImage front = s->images[0];
+
+    VkImageCreateInfo ii{};
+    ii.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType     = VK_IMAGE_TYPE_2D;
+    ii.format        = s->format.format;
+    ii.extent        = {s->extent.width, s->extent.height, 1};
+    ii.mipLevels     = 1;
+    ii.arrayLayers   = 1;
+    ii.samples       = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling        = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ii.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(s->device, &ii, nullptr, &s->backImage) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(s->device, s->backImage, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize  = req.size;
+    ai.memoryTypeIndex = findMemoryTypeIndex(req.memoryTypeBits, dd->memoryProperties,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) return false;
+    if (vkAllocateMemory(s->device, &ai, nullptr, &s->backMemory) != VK_SUCCESS) return false;
+    if (vkBindImageMemory(s->device, s->backImage, s->backMemory, 0) != VK_SUCCESS) return false;
+
+    VkImageViewCreateInfo vi{};
+    vi.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image            = s->backImage;
+    vi.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format           = s->format.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(s->device, &vi, nullptr, &s->backView) != VK_SUCCESS) return false;
+
+    VkCommandPoolCreateInfo pi{};
+    pi.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pi.queueFamilyIndex = dd->queueFamilyIndex;
+    if (vkCreateCommandPool(s->device, &pi, nullptr, &s->copyPool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool        = s->copyPool;
+    cai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 2;
+    if (vkAllocateCommandBuffers(s->device, &cai, s->copyCmds) != VK_SUCCESS) return false;
+
+    for (int first = 1; first >= 0; --first) {
+        VkCommandBuffer cb = s->copyCmds[first ? 0 : 1];
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // resubmitted every frame
+        vkBeginCommandBuffer(cb, &bi);
+
+        // The frame's render passes left the back image in
+        // TRANSFER_SRC_OPTIMAL (earlier in submission order on this queue);
+        // the previous copy wrote the front image.
+        VkMemoryBarrier mb{};
+        mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        VkImageMemoryBarrier fb{};
+        fb.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        fb.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fb.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fb.oldLayout           = first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR;
+        fb.newLayout           = VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR;
+        fb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        fb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        fb.image               = front;
+        fb.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &fb);
+
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.extent         = {s->extent.width, s->extent.height, 1};
+        vkCmdCopyImage(cb, s->backImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       front, VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR, 1, &region);
+
+        // The next frame's render pass overwrites the back image: it must
+        // wait for this copy to have read it.
+        VkMemoryBarrier after{};
+        after.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        after.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = 0;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &after, 0, nullptr, 0, nullptr);
+        if (vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+// VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR offered for this surface (and the
+// device enabled VK_KHR_shared_presentable_image).
+bool supportsSharedDemandRefresh(DeviceData *dd, VkSurfaceKHR surface) {
+    if (!dd->sharedPresentEnabled) return false;
+    uint32_t count = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(dd->physicalDevice, surface, &count, nullptr);
+    std::vector<VkPresentModeKHR> modes(count);
+    if (count) vkGetPhysicalDeviceSurfacePresentModesKHR(dd->physicalDevice, surface, &count, modes.data());
+    if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR) == modes.end())
+        return false;
+    // Frames are copied into the shared image (see SurfaceData): it must
+    // accept transfer writes.
+    auto getCaps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+        vkGetInstanceProcAddr(getInstance(), "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    if (!getCaps2) return false;
+    VkSharedPresentSurfaceCapabilitiesKHR shared{};
+    shared.sType = VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR;
+    VkSurfaceCapabilities2KHR caps{};
+    caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+    caps.pNext = &shared;
+    VkPhysicalDeviceSurfaceInfo2KHR info{};
+    info.sType   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+    info.surface = surface;
+    if (getCaps2(dd->physicalDevice, &info, &caps) != VK_SUCCESS) return false;
+    return (shared.sharedPresentSupportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
 }
 
 // All-or-nothing: on failure no swapchain is left (acquire returns nullptr
@@ -254,7 +407,9 @@ void systems::leal::campello_gpu::appendSurfaceSubmitSync(
     for (const auto &p : presents) {
         waits.push_back(p.surface->acquireSemaphores[p.slot]);
         waitStages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        signals.push_back(p.surface->renderFinished[p.image]);
+        // Front-buffered: the copy into the shared image signals it instead
+        // (completeSurfacePresents()).
+        if (!p.surface->sharedPresent) signals.push_back(p.surface->renderFinished[p.image]);
         signals.push_back(p.surface->slotDone[p.slot]);
     }
 }
@@ -285,6 +440,20 @@ void systems::leal::campello_gpu::completeSurfacePresents(
         chained.pWaitDstStageMask  = &stage;
         vkQueueSubmit(queue, 1, &chained, s->slotFences[p.slot]);
 
+        // Front-buffered: copy the frame (back image) into the shared image,
+        // after the frame's submission (queue order + the copy's barrier),
+        // and present once the copy is done.
+        if (s->sharedPresent) {
+            VkCommandBuffer copy = s->copyCmds[s->sharedTransitioned ? 1 : 0];
+            VkSubmitInfo ci{};
+            ci.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            ci.commandBufferCount   = 1;
+            ci.pCommandBuffers      = &copy;
+            ci.signalSemaphoreCount = 1;
+            ci.pSignalSemaphores    = &s->renderFinished[p.image];
+            vkQueueSubmit(queue, 1, &ci, VK_NULL_HANDLE);
+            s->sharedTransitioned = true;
+        }
         swapchains.push_back(s->swapchain);
         indices.push_back(p.image);
         waits.push_back(s->renderFinished[p.image]);
@@ -393,6 +562,11 @@ std::shared_ptr<TextureView> Surface::acquireNextTexture() {
     vh->device     = s->device;
     vh->imageView  = s->views[image];
     vh->image      = s->images[image];
+    if (s->sharedPresent) {
+        // Front-buffered: draw into the back image (see SurfaceData).
+        vh->imageView = s->backView;
+        vh->image     = s->backImage;
+    }
     vh->format     = s->format.format;
     vh->width      = s->extent.width;
     vh->height     = s->extent.height;
@@ -428,6 +602,18 @@ void Surface::resize(uint32_t width, uint32_t height) {
     if (s->requestedExtent.width == width && s->requestedExtent.height == height) return;
     s->requestedExtent = {width, height};
     s->needsRecreate   = true;
+}
+
+void Surface::setFrontBufferRendering(bool enabled) {
+    SurfaceData *s = surfaceRef(native).get();
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->frontBufferRequested == enabled) return;
+    s->frontBufferRequested = enabled;
+    s->needsRecreate        = true;
+}
+
+bool Surface::isFrontBufferRendering() const noexcept {
+    return surfaceRef(native)->sharedPresent;
 }
 
 uint32_t Surface::getWidth() const noexcept {

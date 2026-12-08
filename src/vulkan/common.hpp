@@ -355,6 +355,9 @@ namespace systems::leal::campello_gpu {
         uint32_t                  queueFamilyIndex     = 0;
         bool                      rayTracingEnabled    = false;
         bool                      hasDynamicRendering  = true;
+        // VK_KHR_shared_presentable_image enabled: Surfaces can use
+        // front-buffer rendering (Surface::setFrontBufferRendering()).
+        bool                      sharedPresentEnabled = false;
         uint32_t                  currentImageIndex    = 0;
 
         // Cooperative matrix (VK_KHR_cooperative_matrix): whether the extension was

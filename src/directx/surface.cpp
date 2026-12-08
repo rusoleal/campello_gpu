@@ -278,3 +278,7 @@ uint32_t Surface::getHeight() const noexcept {
 PixelFormat Surface::getPixelFormat() const noexcept {
     return PixelFormat::rgba8unorm;
 }
+
+// Front-buffer rendering is Vulkan-only (see surface.hpp): a no-op here.
+void systems::leal::campello_gpu::Surface::setFrontBufferRendering(bool) {}
+bool systems::leal::campello_gpu::Surface::isFrontBufferRendering() const noexcept { return false; }

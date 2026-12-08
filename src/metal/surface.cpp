@@ -128,3 +128,7 @@ PixelFormat Surface::getPixelFormat() const noexcept {
     // (see toMTLPixelFormat in common.hpp).
     return static_cast<PixelFormat>(data->layer->pixelFormat());
 }
+
+// Front-buffer rendering is Vulkan-only (see surface.hpp): a no-op here.
+void systems::leal::campello_gpu::Surface::setFrontBufferRendering(bool) {}
+bool systems::leal::campello_gpu::Surface::isFrontBufferRendering() const noexcept { return false; }

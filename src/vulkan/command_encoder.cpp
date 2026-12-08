@@ -20,6 +20,7 @@
 #include "query_set_handle.hpp"
 #include "texture_handle.hpp"
 #include "texture_view_handle.hpp"
+#include "surface_handle.hpp"
 #include "acceleration_structure_handle.hpp"
 
 using namespace systems::leal::campello_gpu;
@@ -159,6 +160,13 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
     auto *surfaceViewHandle = hasExplicitView
         ? (TextureViewHandle *)descriptor.colorAttachments[0].view->native : nullptr;
     const bool surfacePass = surfaceViewHandle && surfaceViewHandle->surface;
+    // Front-buffered surface (Surface::setFrontBufferRendering()): the view is
+    // the surface's back image, which the surface copies into the shared
+    // front image after this command buffer. It ends in TRANSFER_SRC_OPTIMAL
+    // instead of PRESENT_SRC_KHR.
+    const bool sharedPresent = surfacePass && surfaceViewHandle->surface->sharedPresent;
+    const VkImageLayout surfaceDoneLayout = sharedPresent ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                          : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     // The swapchain image view / format this pass renders into, from whichever
     // swapchain it is (a Surface's, or the device's legacy one).
     VkImageView swapchainAttachView = VK_NULL_HANDLE;
@@ -257,7 +265,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
             VkImageMemoryBarrier barrier{};
             barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barrier.oldLayout           = firstPass ? VK_IMAGE_LAYOUT_UNDEFINED
-                                                    : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                                                    : surfaceDoneLayout;
             barrier.newLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -410,6 +418,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
     auto rpeHandle = new RenderPassEncoderHandle();
     rpeHandle->commandBuffer         = data->commandBuffer;
     rpeHandle->isSwapchain           = isSwapchain;
+    rpeHandle->sharedPresent         = sharedPresent;
     rpeHandle->currentSwapchainImage = isSwapchain ? firstImage : VK_NULL_HANDLE;
     rpeHandle->offscreenImage        = isSwapchain ? VK_NULL_HANDLE : firstImage;
     rpeHandle->offscreenExtent       = renderExtent;
@@ -489,7 +498,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
             // every call. See that field's doc comment: buildRenderPass()
             // is a pure function of this key, so a cache hit is always
             // functionally identical to what a fresh build would produce.
-            VkImageLayout finalLayout = isSwapchain ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+            VkImageLayout finalLayout = isSwapchain ? surfaceDoneLayout
                                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             // A pass with no color attachments (depth-only, or fully
             // attachment-less) has no color format to derive — leave it

@@ -151,7 +151,8 @@ void RenderPassEncoder::end() {
     if (data->isSwapchain) {
         // Swapchain: transition to PRESENT_SRC_KHR for presentation.
         barrier.image         = data->currentSwapchainImage;
-        barrier.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barrier.newLayout     = data->sharedPresent ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                    : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         barrier.dstAccessMask = VK_ACCESS_NONE;
         vkCmdPipelineBarrier(data->commandBuffer,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,

@@ -129,6 +129,10 @@ namespace systems::leal::campello_gpu {
 
 } // namespace systems::leal::campello_gpu
 
+// Whether the instance enabled VK_KHR_get_surface_capabilities2 (set when the
+// instance is created, read when devices are created).
+static bool g_hasSurfaceCapabilities2 = false;
+
 // Creates a compatible VkRenderPass for the traditional-render-pass fallback path.
 // colorFinalLayout: PRESENT_SRC_KHR for swapchain, GENERAL for offscreen.
 VkRenderPass buildRenderPass(VkDevice device,
@@ -422,6 +426,13 @@ VkInstance systems::leal::campello_gpu::getInstance()
     if (enumeratePortability)
         requiredExtensions.push_back("VK_KHR_portability_enumeration");
 #endif
+
+    // Required by VK_KHR_shared_presentable_image (front-buffer rendering,
+    // Surface::setFrontBufferRendering()).
+    if (hasInstanceExtension("VK_KHR_get_surface_capabilities2")) {
+        requiredExtensions.push_back("VK_KHR_get_surface_capabilities2");
+        g_hasSurfaceCapabilities2 = true;
+    }
 
     std::vector<const char *> enabledLayers;
 
@@ -882,6 +893,18 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     }
     if (surface != VK_NULL_HANDLE || swapchainExtSupported)
         deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    // Shared presentable images: Surface::setFrontBufferRendering().
+    bool sharedPresentSupported = false;
+    if (swapchainExtSupported && g_hasSurfaceCapabilities2) {
+        for (const auto &ext : availableExtensions) {
+            if (strcmp(ext.extensionName, VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME) == 0) {
+                sharedPresentSupported = true;
+                break;
+            }
+        }
+    }
+    if (sharedPresentSupported)
+        deviceExtensions.push_back(VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME);
     // Dynamic rendering is core in Vulkan 1.3; on older devices we need the extension.
     if (!isVulkan13 && hasDynRender)
         deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
@@ -1306,6 +1329,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->queueFamilyForeignEnabled = ahbImportSupported && hasQueueFamilyForeign;
 #endif
     deviceData->hasDynamicRendering      = hasDynRenderSupport;
+    deviceData->sharedPresentEnabled     = sharedPresentSupported;
     deviceData->swapchainRenderPassClear = swapchainRenderPassClear;
     deviceData->swapchainRenderPassLoad  = swapchainRenderPassLoad;
     deviceData->swapchainFramebuffers    = std::move(swapchainFramebuffers);

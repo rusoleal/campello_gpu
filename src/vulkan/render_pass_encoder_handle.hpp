@@ -14,6 +14,7 @@ namespace systems::leal::campello_gpu {
         // Swapchain path
         VkImage          currentSwapchainImage = VK_NULL_HANDLE;
         bool             isSwapchain           = false;
+        bool             sharedPresent         = false;  ///< Front-buffered surface's back image (ends in TRANSFER_SRC_OPTIMAL)
         // Offscreen path
         VkImage          offscreenImage        = VK_NULL_HANDLE;
         /// A depth attachment that is also a sampled texture (a shadow map):
