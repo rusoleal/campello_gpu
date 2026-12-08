@@ -2956,7 +2956,9 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
     toReturn->layoutRef          = descriptor.layout;
 
     deviceData->computePipelineCount++;
-    return std::shared_ptr<ComputePipeline>(new ComputePipeline(toReturn));
+    auto computePipeline = std::shared_ptr<ComputePipeline>(new ComputePipeline(toReturn));
+    computePipeline->declaredSize = descriptor.compute.workgroupSize;
+    return computePipeline;
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {

@@ -257,6 +257,16 @@ TEST(ComputeDescriptor, CanBeConstructed) {
     EXPECT_EQ(desc.module, nullptr);
 }
 
+TEST(ComputeDescriptor, WorkgroupSizeIsNotGivenByDefault) {
+    ComputeDescriptor desc{};
+    EXPECT_EQ(desc.workgroupSize.x, 0u);
+    EXPECT_EQ(desc.workgroupSize.y, 0u);
+    EXPECT_EQ(desc.workgroupSize.z, 0u);
+    desc.workgroupSize = {16, 16, 1};
+    EXPECT_EQ(desc.workgroupSize.x, 16u);
+    EXPECT_EQ(desc.workgroupSize.y, 16u);
+}
+
 TEST(ComputePipelineDescriptor, EntryPointPropagates) {
     ComputePipelineDescriptor desc{};
     desc.compute.entryPoint = "myKernel";
