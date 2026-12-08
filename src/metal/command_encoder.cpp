@@ -160,6 +160,38 @@ void CommandEncoder::copyBufferToTexture(
     blitEncoder->endEncoding();
 }
 
+void CommandEncoder::copyBufferToTextureRegion(
+    std::shared_ptr<Buffer>  source,
+    uint64_t                 sourceOffset,
+    uint64_t                 bytesPerRow,
+    std::shared_ptr<Texture> destination,
+    uint32_t                 mipLevel,
+    uint32_t                 arrayLayer,
+    uint32_t                 x,
+    uint32_t                 y,
+    uint32_t                 width,
+    uint32_t                 height)
+{
+    if (!native || !source || !destination || width == 0 || height == 0 || bytesPerRow == 0) return;
+    MetalAutoreleasePool pool;
+    auto *cmdBuffer   = static_cast<MTL::CommandBuffer *>(native);
+    auto *bufHandle   = static_cast<MetalBufferHandle *>(source->native);
+    auto *texHandle   = static_cast<MetalTextureHandle *>(destination->native);
+    auto *blitEncoder = cmdBuffer->blitCommandEncoder();
+    if (!blitEncoder) return;
+    blitEncoder->copyFromBuffer(
+        bufHandle->buffer,
+        static_cast<NS::UInteger>(sourceOffset),
+        static_cast<NS::UInteger>(bytesPerRow),
+        static_cast<NS::UInteger>(bytesPerRow) * height,
+        MTL::Size::Make(width, height, 1),
+        texHandle->texture,
+        arrayLayer,
+        mipLevel,
+        MTL::Origin::Make(x, y, 0));
+    blitEncoder->endEncoding();
+}
+
 void CommandEncoder::copyTextureToBuffer(
     std::shared_ptr<Texture> source,
     uint32_t mipLevel,

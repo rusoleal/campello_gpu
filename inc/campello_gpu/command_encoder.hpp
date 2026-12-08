@@ -122,6 +122,40 @@ namespace systems::leal::campello_gpu
             uint32_t                 arrayLayer);
 
         /**
+         * @brief Copies a rectangle from a buffer into part of a texture
+         * subresource; the rest of the texture keeps its contents.
+         *
+         * For updating a small changed region of a large texture every frame
+         * (a painting canvas): a whole-texture copy moves every texel.
+         * Uncompressed formats only.
+         *
+         * Backend rules on the source layout: D3D12 needs `sourceOffset`
+         * aligned to 512 bytes and `bytesPerRow` to 256; WebGPU needs
+         * `bytesPerRow` aligned to 256. Metal and Vulkan need only texel
+         * alignment.
+         *
+         * @param source            Source buffer (`BufferUsage::copySrc`).
+         * @param sourceOffset      Byte offset of the rectangle's first texel in the buffer.
+         * @param bytesPerRow       Row pitch of the source buffer, in bytes (not 0).
+         * @param destination       Destination texture (`TextureUsage::copyDst`).
+         * @param mipLevel          Mip level to write into.
+         * @param arrayLayer        Array layer or depth slice to write into.
+         * @param x, y              Top-left texel of the destination rectangle.
+         * @param width, height     Size of the rectangle, in texels.
+         */
+        void copyBufferToTextureRegion(
+            std::shared_ptr<Buffer>  source,
+            uint64_t                 sourceOffset,
+            uint64_t                 bytesPerRow,
+            std::shared_ptr<Texture> destination,
+            uint32_t                 mipLevel,
+            uint32_t                 arrayLayer,
+            uint32_t                 x,
+            uint32_t                 y,
+            uint32_t                 width,
+            uint32_t                 height);
+
+        /**
          * @brief Copies texture data into a buffer.
          *
          * Copies the contents of a texture subresource into a buffer. This is

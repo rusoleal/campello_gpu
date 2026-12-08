@@ -932,6 +932,66 @@ void CommandEncoder::copyBufferToTexture(
     texH->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
 }
 
+void CommandEncoder::copyBufferToTextureRegion(
+    std::shared_ptr<Buffer>  source,
+    uint64_t                 sourceOffset,
+    uint64_t                 bytesPerRow,
+    std::shared_ptr<Texture> destination,
+    uint32_t                 mipLevel,
+    uint32_t                 arrayLayer,
+    uint32_t                 x,
+    uint32_t                 y,
+    uint32_t                 width,
+    uint32_t                 height)
+{
+    if (!source || !destination || width == 0 || height == 0 || bytesPerRow == 0) return;
+    auto data = (CommandEncoderHandle *)this->native;
+    auto bufH = (BufferHandle *)source->native;
+    auto texH = (TextureHandle *)destination->native;
+
+    // Unlike copyBufferToTexture, the rest of the texture must survive: the
+    // transition starts from the layout the texture is really in.
+    VkImageMemoryBarrier barrier{};
+    barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout           = texH->currentLayout;
+    barrier.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image               = texH->image;
+    barrier.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1, arrayLayer, 1 };
+    barrier.srcAccessMask       = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(data->commandBuffer,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    const uint64_t texelBits = getPixelFormatSize(texH->pixelFormat);
+    const uint64_t texelBytes = texelBits >= 8 ? texelBits / 8 : 1;
+    VkBufferImageCopy region{};
+    region.bufferOffset                    = sourceOffset;
+    region.bufferRowLength                 = static_cast<uint32_t>(bytesPerRow / texelBytes);
+    region.bufferImageHeight               = 0;
+    region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel       = mipLevel;
+    region.imageSubresource.baseArrayLayer = arrayLayer;
+    region.imageSubresource.layerCount     = 1;
+    region.imageOffset                     = { static_cast<int32_t>(x), static_cast<int32_t>(y), 0 };
+    region.imageExtent                     = { width, height, 1 };
+    vkCmdCopyBufferToImage(data->commandBuffer, bufH->buffer, texH->image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout     = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    vkCmdPipelineBarrier(data->commandBuffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    texH->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
 void CommandEncoder::copyTextureToBuffer(
     std::shared_ptr<Texture> source,
     uint32_t mipLevel,
