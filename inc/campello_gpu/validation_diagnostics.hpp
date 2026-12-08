@@ -16,8 +16,10 @@ namespace systems::leal::campello_gpu {
      *
      * On WebGPU (Emscripten) this instead counts uncaptured WebGPU errors
      * (validation, out-of-memory, internal) reported by the device's
-     * uncaptured-error callback, in every build. Metal and DirectX always
-     * return 0.
+     * uncaptured-error callback, in every build. On DirectX it counts the
+     * D3D12 debug layer's ERROR and CORRUPTION messages, read at each
+     * submit(), in debug builds (the layer is on there; release builds
+     * return 0). Metal always returns 0.
      *
      * Intended for tests: reset before an operation under test, then assert
      * this is still 0 afterward, instead of relying on a human reading
