@@ -4,6 +4,8 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.40.5] - 2026-12-08
+
 ### Fixed
 - **D3D12: texture copies start from the texture's real state.** `copyBufferToTexture()`, `copyTextureToBuffer()` and `copyTextureToTexture()` declared the subresource they copy to be in COMMON. A render target is created in RENDER_TARGET, and a rendered texture is left shader-readable, so those barriers were invalid. The copies also left the subresource in COMMON while the tracked state still said otherwise, so `generateMipmaps()` after copies in the same command buffer started from the wrong state. That is how campello_renderer builds its environment cube. The copies now bring the whole texture to COMMON first. Test: `CommandEncoder.GenerateMipmapsAfterCopiesInOneCommandBuffer`.
 
