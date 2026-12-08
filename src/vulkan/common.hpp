@@ -358,6 +358,9 @@ namespace systems::leal::campello_gpu {
         // VK_KHR_shared_presentable_image enabled: Surfaces can use
         // front-buffer rendering (Surface::setFrontBufferRendering()).
         bool                      sharedPresentEnabled = false;
+        // VK_GOOGLE_display_timing enabled (null otherwise):
+        // Surface::getPastPresentTimings().
+        PFN_vkGetPastPresentationTimingGOOGLE pfnGetPastPresentationTiming = nullptr;
         uint32_t                  currentImageIndex    = 0;
 
         // Cooperative matrix (VK_KHR_cooperative_matrix): whether the extension was

@@ -905,6 +905,18 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     }
     if (sharedPresentSupported)
         deviceExtensions.push_back(VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME);
+    // Display times of presented frames: Surface::getPastPresentTimings().
+    bool displayTimingSupported = false;
+    if (swapchainExtSupported) {
+        for (const auto &ext : availableExtensions) {
+            if (strcmp(ext.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0) {
+                displayTimingSupported = true;
+                break;
+            }
+        }
+    }
+    if (displayTimingSupported)
+        deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     // Dynamic rendering is core in Vulkan 1.3; on older devices we need the extension.
     if (!isVulkan13 && hasDynRender)
         deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
@@ -1330,6 +1342,10 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
 #endif
     deviceData->hasDynamicRendering      = hasDynRenderSupport;
     deviceData->sharedPresentEnabled     = sharedPresentSupported;
+    if (displayTimingSupported) {
+        deviceData->pfnGetPastPresentationTiming = (PFN_vkGetPastPresentationTimingGOOGLE)
+            vkGetDeviceProcAddr(toReturn, "vkGetPastPresentationTimingGOOGLE");
+    }
     deviceData->swapchainRenderPassClear = swapchainRenderPassClear;
     deviceData->swapchainRenderPassLoad  = swapchainRenderPassLoad;
     deviceData->swapchainFramebuffers    = std::move(swapchainFramebuffers);

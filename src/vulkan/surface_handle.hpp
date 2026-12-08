@@ -107,6 +107,9 @@ namespace systems::leal::campello_gpu {
         VkCommandPool     copyPool   = VK_NULL_HANDLE;
         VkCommandBuffer   copyCmds[2] = {};
 
+        // Surface::setNextPresentId(): the id for the next schedulePresent().
+        uint32_t          nextPresentId = 0;
+
 #ifdef __ANDROID__
         ANativeWindow* window = nullptr;  ///< ANativeWindow_acquire()'d.
 #endif
@@ -121,6 +124,7 @@ namespace systems::leal::campello_gpu {
         std::shared_ptr<SurfaceData> surface;
         uint32_t image = 0;
         uint32_t slot  = 0;
+        uint32_t presentId = 0;  ///< VK_GOOGLE_display_timing presentID (0 = none)
     };
 
     /**

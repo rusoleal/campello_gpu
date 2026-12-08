@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 #include <campello_gpu/constants/pixel_format.hpp>
 
 namespace systems::leal::campello_gpu
@@ -67,6 +68,13 @@ namespace systems::leal::campello_gpu
      *
      * Destroy every surface before its `Device`.
      */
+    /** @brief When a presented frame reached the display (see Surface::getPastPresentTimings()). */
+    struct PresentTiming
+    {
+        uint32_t presentId           = 0;  ///< The id given with Surface::setNextPresentId()
+        uint64_t actualPresentTimeNs = 0;  ///< Android: CLOCK_MONOTONIC (std::chrono::steady_clock) nanoseconds
+    };
+
     class Surface
     {
     private:
@@ -151,6 +159,26 @@ namespace systems::leal::campello_gpu
          *        (see `setFrontBufferRendering()`).
          */
         bool isFrontBufferRendering() const noexcept;
+
+        /**
+         * @brief Whether this surface reports when frames reach the display
+         *        (`getPastPresentTimings()`). Vulkan with
+         *        `VK_GOOGLE_display_timing` (Android) only.
+         */
+        bool supportsPresentTiming() const noexcept;
+
+        /**
+         * @brief Tags the next `schedulePresent()` with `id` (non-zero), to
+         *        find its display time later in `getPastPresentTimings()`.
+         */
+        void setNextPresentId(uint32_t id);
+
+        /**
+         * @brief Display times of tagged presents that have reached the
+         *        display since the last call, oldest first. Call it on the
+         *        thread that presents this surface. Empty when unsupported.
+         */
+        std::vector<PresentTiming> getPastPresentTimings();
 
         /** @brief Current swapchain image width in physical pixels. */
         uint32_t getWidth() const noexcept;

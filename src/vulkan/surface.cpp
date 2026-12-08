@@ -10,6 +10,7 @@
 #include "command_buffer_handle.hpp"
 
 #include <algorithm>
+#include <utility>
 
 #ifdef __ANDROID__
 #include <vulkan/vulkan_android.h>
@@ -463,6 +464,23 @@ void systems::leal::campello_gpu::completeSurfacePresents(
     std::vector<VkResult> results(presents.size(), VK_SUCCESS);
     VkPresentInfoKHR info{};
     info.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    // VK_GOOGLE_display_timing: tag presents with their ids (one entry per
+    // swapchain, 0 for untagged ones).
+    std::vector<VkPresentTimeGOOGLE> times;
+    VkPresentTimesInfoGOOGLE timesInfo{};
+    if (presents.front().surface->deviceData->pfnGetPastPresentationTiming) {
+        bool any = false;
+        for (const auto &p : presents) {
+            times.push_back(VkPresentTimeGOOGLE{p.presentId, 0});
+            any = any || p.presentId != 0;
+        }
+        if (any) {
+            timesInfo.sType          = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+            timesInfo.swapchainCount = (uint32_t)times.size();
+            timesInfo.pTimes         = times.data();
+            info.pNext               = &timesInfo;
+        }
+    }
     info.waitSemaphoreCount = (uint32_t)waits.size();
     info.pWaitSemaphores    = waits.data();
     info.swapchainCount     = (uint32_t)swapchains.size();
@@ -589,7 +607,8 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
     if (!ref->acquired) return false;
 
     auto *cb = static_cast<CommandBufferHandle *>(commandBuffer->native);
-    cb->surfacePresents.push_back(SurfacePresent{ref, ref->acquiredImage, ref->acquiredSlot});
+    cb->surfacePresents.push_back(SurfacePresent{ref, ref->acquiredImage, ref->acquiredSlot,
+                                                 std::exchange(ref->nextPresentId, 0u)});
     ref->acquired = false;
     ref->acquiredView.reset();
     return true;
@@ -614,6 +633,35 @@ void Surface::setFrontBufferRendering(bool enabled) {
 
 bool Surface::isFrontBufferRendering() const noexcept {
     return surfaceRef(native)->sharedPresent;
+}
+
+bool Surface::supportsPresentTiming() const noexcept {
+    return surfaceRef(native)->deviceData->pfnGetPastPresentationTiming != nullptr;
+}
+
+void Surface::setNextPresentId(uint32_t id) {
+    SurfaceData *s = surfaceRef(native).get();
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->nextPresentId = id;
+}
+
+std::vector<PresentTiming> Surface::getPastPresentTimings() {
+    std::vector<PresentTiming> out;
+    SurfaceData *s = surfaceRef(native).get();
+    auto fn = s->deviceData->pfnGetPastPresentationTiming;
+    if (!fn) return out;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->swapchain == VK_NULL_HANDLE) return out;
+    uint32_t count = 0;
+    if (fn(s->device, s->swapchain, &count, nullptr) != VK_SUCCESS || count == 0) return out;
+    std::vector<VkPastPresentationTimingGOOGLE> timings(count);
+    if (fn(s->device, s->swapchain, &count, timings.data()) < 0) return out;
+    timings.resize(count);
+    for (const auto &t : timings) {
+        if (t.presentID == 0 || t.actualPresentTime == 0) continue;
+        out.push_back(PresentTiming{t.presentID, t.actualPresentTime});
+    }
+    return out;
 }
 
 uint32_t Surface::getWidth() const noexcept {
