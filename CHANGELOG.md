@@ -4,6 +4,9 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **WebGPU: `generateMipmaps()` fills cubes, cube arrays and 2D arrays**, each layer (a cube's faces) with its own chain, through 2D views. It only did single-layer 2D textures and returned false for the rest, so a cube's mips stayed empty: campello_renderer's environment bake read black from them. As on D3D12, the texture needs `TextureUsage::renderTarget`. Test: `CommandEncoder.GenerateMipmapsFillsEveryFaceOfACube`.
+
 ## [0.40.3] - 2026-12-07
 
 ### Fixed
