@@ -1271,12 +1271,19 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         // created with any VkDescriptorPoolSize::type with
         // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER".
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kPersistentPoolSets },
+        // Persistent compute bind groups (storage buffers and images) need
+        // room too. Without it the validation layer warns on allocation:
+        // Adreno allocates anyway, other drivers return
+        // VK_ERROR_OUT_OF_POOL_MEMORY or fail later.
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kPersistentPoolSets },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          kPersistentPoolSets },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPersistentPoolSets },
     };
     VkDescriptorPoolCreateInfo persistentPoolInfo{};
     persistentPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     persistentPoolInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     persistentPoolInfo.maxSets       = kPersistentPoolSets;
-    persistentPoolInfo.poolSizeCount = 3;
+    persistentPoolInfo.poolSizeCount = uint32_t(std::size(persistentPoolSizes));
     persistentPoolInfo.pPoolSizes    = persistentPoolSizes;
     VkDescriptorPool persistentPool = VK_NULL_HANDLE;
     vkCreateDescriptorPool(toReturn, &persistentPoolInfo, nullptr, &persistentPool);

@@ -25,6 +25,19 @@
 
 using namespace systems::leal::campello_gpu;
 
+namespace {
+    // The layout a copy leaves its destination in. Bind groups describe
+    // sampled textures as SHADER_READ_ONLY_OPTIMAL (createBindGroup), so a
+    // texture that can be sampled must end there, as Texture::upload() does:
+    // GENERAL made every later draw sampling it invalid
+    // (VUID-vkCmdDraw-None-09600; Adreno tolerated it). GENERAL otherwise.
+    VkImageLayout layoutAfterCopy(const TextureHandle* t)
+    {
+        return ((int)t->usage & (int)TextureUsage::textureBinding) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                    : VK_IMAGE_LAYOUT_GENERAL;
+    }
+}
+
 // Extern function pointers for VK_KHR_dynamic_rendering (loaded in device.cpp)
 extern PFN_vkCmdBeginRenderingKHR pfnCmdBeginRenderingKHR;
 
@@ -920,16 +933,16 @@ void CommandEncoder::copyBufferToTexture(
                            texH->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &region);
 
-    // Leave destination in GENERAL so it is immediately usable for any purpose.
+    // Leave the destination ready to sample (see layoutAfterCopy()).
     barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.newLayout     = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout     = layoutAfterCopy(texH);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     vkCmdPipelineBarrier(data->commandBuffer,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
-    texH->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    texH->currentLayout = layoutAfterCopy(texH);
 }
 
 void CommandEncoder::copyBufferToTextureRegion(
@@ -982,14 +995,14 @@ void CommandEncoder::copyBufferToTextureRegion(
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.newLayout     = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout     = layoutAfterCopy(texH);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     vkCmdPipelineBarrier(data->commandBuffer,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
-    texH->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    texH->currentLayout = layoutAfterCopy(texH);
 }
 
 void CommandEncoder::copyTextureToBuffer(
@@ -1111,8 +1124,8 @@ void CommandEncoder::copyTextureToTexture(
                    dstH->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &copyRegion);
 
-    // Restore layouts. Source goes back to what it was; destination becomes GENERAL
-    // so it is accessible for any subsequent use (sampling, storage, etc.).
+    // Restore layouts. Source goes back to what it was; the destination is
+    // left ready to sample (see layoutAfterCopy()).
     VkImageLayout srcRestore = (srcH->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
                                ? VK_IMAGE_LAYOUT_GENERAL
                                : srcH->currentLayout;
@@ -1124,7 +1137,7 @@ void CommandEncoder::copyTextureToTexture(
     barriers[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, srcMipLevel, 1, 0, VK_REMAINING_ARRAY_LAYERS };
 
     barriers[1].oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barriers[1].newLayout     = VK_IMAGE_LAYOUT_GENERAL;
+    barriers[1].newLayout     = layoutAfterCopy(dstH);
     barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barriers[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     barriers[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, dstMipLevel, 1, 0, VK_REMAINING_ARRAY_LAYERS };
@@ -1135,7 +1148,7 @@ void CommandEncoder::copyTextureToTexture(
                          0, 0, nullptr, 0, nullptr, 2, barriers);
 
     srcH->currentLayout = srcRestore;
-    dstH->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    dstH->currentLayout = layoutAfterCopy(dstH);
 }
 
 bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
