@@ -4,6 +4,20 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-10
+
+### Added
+- **Front-buffer rendering on Vulkan surfaces (Android):** `Surface::setFrontBufferRendering()` and `isFrontBufferRendering()`. With `VK_KHR_shared_presentable_image`, the swapchain becomes one shared image in `SHARED_DEMAND_REFRESH` mode, scanned out with no present queue: a frame doesn't wait the 1-2 refreshes a queued one does (low-latency stylus inking). Frames are drawn into a back image and copied into the shared image in one step after each frame's command buffer, so the display never shows a half-drawn frame. The instance enables `VK_KHR_get_surface_capabilities2` and the device the extension when available. Metal, D3D12 and WebGPU: no-op.
+- **Present timing on Vulkan surfaces** (`VK_GOOGLE_display_timing`): `Surface::supportsPresentTiming()`, `setNextPresentId()` and `getPastPresentTimings()` tag a present and read back when it reached the display (`CLOCK_MONOTONIC` on Android). Other backends report it unsupported.
+- **`Device::createTextureFromAHardwareBuffer()`** (Vulkan, Android): imports an RGBA8, single-layer `AHardwareBuffer` as a dedicated-allocation image, usable as a render target and a sampled texture (draw into a SurfaceControl layer's buffer).
+- **`ComputeDescriptor::workgroupSize`** (default `{0,0,0}`: not given): the workgroup size the shader was written for. Metal kernels don't carry one, so Metal dispatched `threadExecutionWidth x 1 x 1` whatever the shader declared, and 2D groups or shared memory didn't work there. Given, Metal dispatches workgroups of that size and `ComputePipeline::getWorkgroupSize()` reports it on every backend (Vulkan reported `{1,1,1}`).
+- **`CommandEncoder::copyBufferToTextureRegion()`:** copies a rectangle of a buffer into part of a texture and keeps the rest (redrawing a small changed region of a large texture every frame). Metal, Vulkan, WebGPU and D3D12; uncompressed formats.
+
+### Fixed
+- **Vulkan: buffer copies in one command buffer are ordered.** A copy into a buffer and a later copy out of it had no barrier between them, so the second could read before the first landed (Metal and WebGPU order an encoder's commands). A transfer-to-transfer barrier now comes before each copy.
+- **Vulkan: the persistent descriptor pool has room for storage buffers, storage images and combined image samplers.** Persistent compute bind groups allocated from it anyway: Adreno allows it, other drivers fail.
+- **Vulkan: copies into a sampleable texture leave it in `SHADER_READ_ONLY_OPTIMAL`,** as `Texture::upload()` does. They left it `GENERAL` while bind groups describe sampled textures as read-only, so later draws sampling it were invalid (found with the validation layer).
+
 ## [0.41.0] - 2026-12-10
 
 ### Changed
