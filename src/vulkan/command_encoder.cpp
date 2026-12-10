@@ -464,6 +464,11 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
         // ── Traditional vkCmdBeginRenderPass path ─────────────────────────────
         VkRenderPass  rp = VK_NULL_HANDLE;
         VkFramebuffer fb = VK_NULL_HANDLE;
+        // An imageless framebuffer takes its views here, at begin.
+        std::vector<VkImageView>        beginViews;
+        VkRenderPassAttachmentBeginInfo attachmentBegin{};
+        attachmentBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO;
+        bool imagelessBegin = false;
 
         VkFormat depthFormat = VK_FORMAT_UNDEFINED;
         VkImageView depthView = VK_NULL_HANDLE;
@@ -563,43 +568,124 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
             }
 
             std::vector<VkImageView> attachments(3 + extraColorFormats.size());
+            // The view handles behind `attachments`, null for a swapchain image.
+            std::vector<TextureViewHandle *> attachmentHandles(attachments.size(), nullptr);
             uint32_t    attachCount = 0;
             if (!descriptor.colorAttachments.empty()) {
-                attachments[attachCount++] = isSwapchain
-                    ? swapchainAttachView
-                    : ((TextureViewHandle *)descriptor.colorAttachments[0].view->native)->imageView;
+                if (isSwapchain) {
+                    attachments[attachCount++] = swapchainAttachView;
+                } else {
+                    auto *cvh = (TextureViewHandle *)descriptor.colorAttachments[0].view->native;
+                    attachmentHandles[attachCount] = cvh;
+                    attachments[attachCount++]     = cvh->imageView;
+                }
             }
-            if (depthView != VK_NULL_HANDLE)
+            if (depthView != VK_NULL_HANDLE) {
+                attachmentHandles[attachCount] =
+                    (TextureViewHandle *)descriptor.depthStencilAttachment->view->native;
                 attachments[attachCount++] = depthView;
+            }
             // Must come last -- matches buildRenderPass()'s attachment push order
             // (color, then depth, then resolve) exactly.
-            if (resolveImageView != VK_NULL_HANDLE)
+            if (resolveImageView != VK_NULL_HANDLE) {
+                attachmentHandles[attachCount] =
+                    (TextureViewHandle *)descriptor.colorAttachments[0].resolveTarget->native;
                 attachments[attachCount++] = resolveImageView;
+            }
             // Then color attachments 1..N-1 (buildRenderPass() pushes them last).
             for (size_t a = 1; a <= extraColorFormats.size(); a++) {
-                attachments[attachCount++] =
-                    ((TextureViewHandle *)descriptor.colorAttachments[a].view->native)->imageView;
+                auto *evh = (TextureViewHandle *)descriptor.colorAttachments[a].view->native;
+                attachmentHandles[attachCount] = evh;
+                attachments[attachCount++]     = evh->imageView;
             }
 
-            VkFramebufferCreateInfo fbInfo{};
-            fbInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-            fbInfo.renderPass      = rp;
-            fbInfo.attachmentCount = attachCount;
-            fbInfo.pAttachments    = attachments.data();
-            fbInfo.width           = renderExtent.width;
-            fbInfo.height          = renderExtent.height;
-            fbInfo.layers          = 1;
-            vkCreateFramebuffer(data->device, &fbInfo, nullptr, &fb);
+            // A cached imageless framebuffer when every attachment is a
+            // texture made for one (see DeviceData::imagelessFramebufferCache):
+            // a view of the texture's own format, from Device::createTexture().
+            bool imageless = data->deviceData->imagelessFramebuffers && attachCount > 0;
+            for (uint32_t a = 0; imageless && a < attachCount; a++) {
+                const TextureViewHandle *vh = attachmentHandles[a];
+                const TextureHandle     *t  = vh ? vh->ownerTexture : nullptr;
+                imageless = t && t->formatListed && vh->format == t->vkFormat;
+            }
+            if (imageless) {
+                ImagelessFramebufferKey key;
+                key.renderPass = rp;
+                key.width      = renderExtent.width;
+                key.height     = renderExtent.height;
+                for (uint32_t a = 0; a < attachCount; a++) {
+                    const TextureViewHandle *vh = attachmentHandles[a];
+                    key.attachments.push_back({vh->ownerTexture->vkUsage, vh->ownerTexture->vkFlags,
+                                               vh->width, vh->height, vh->layerCount, vh->format});
+                }
+                auto &fbCache = data->deviceData->imagelessFramebufferCache;
+                auto  fbIt    = fbCache.find(key);
+                if (fbIt == fbCache.end()) {
+                    std::vector<VkFramebufferAttachmentImageInfo> imageInfos(attachCount);
+                    for (uint32_t a = 0; a < attachCount; a++) {
+                        const auto &k = key.attachments[a];
+                        imageInfos[a]                 = {};
+                        imageInfos[a].sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO;
+                        imageInfos[a].flags           = k.flags;
+                        imageInfos[a].usage           = k.usage;
+                        imageInfos[a].width           = k.width;
+                        imageInfos[a].height          = k.height;
+                        imageInfos[a].layerCount      = k.layerCount;
+                        imageInfos[a].viewFormatCount = 1;
+                        imageInfos[a].pViewFormats    = &k.format;
+                    }
+                    VkFramebufferAttachmentsCreateInfo attachmentsInfo{};
+                    attachmentsInfo.sType                    = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO;
+                    attachmentsInfo.attachmentImageInfoCount = attachCount;
+                    attachmentsInfo.pAttachmentImageInfos    = imageInfos.data();
 
-            // The framebuffer is still per-(image view, extent) so it
-            // can't be reused across different offscreen textures — defer
-            // its destruction to the CommandBuffer destructor as before.
-            // The render pass, by contrast, is now owned by
-            // DeviceData::offscreenRenderPassCache (see above) and must
-            // NOT also be queued for per-command-buffer destruction, or
-            // the first frame to finish would destroy a handle every
-            // future frame still expects to find cached and valid.
-            data->transientFramebuffers.push_back(fb);
+                    VkFramebufferCreateInfo fbInfo{};
+                    fbInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                    fbInfo.pNext           = &attachmentsInfo;
+                    fbInfo.flags           = VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT;
+                    fbInfo.renderPass      = rp;
+                    fbInfo.attachmentCount = attachCount;
+                    fbInfo.pAttachments    = nullptr;
+                    fbInfo.width           = renderExtent.width;
+                    fbInfo.height          = renderExtent.height;
+                    fbInfo.layers          = 1;
+                    VkFramebuffer created = VK_NULL_HANDLE;
+                    if (vkCreateFramebuffer(data->device, &fbInfo, nullptr, &created) == VK_SUCCESS) {
+                        ++data->deviceData->framebufferCount;
+                        fbIt = fbCache.emplace(std::move(key), DeviceData::CachedFramebuffer{created, 0}).first;
+                    }
+                }
+                if (fbIt != fbCache.end()) {
+                    fbIt->second.lastUsedRing = data->deviceData->ringCount;
+                    fb = fbIt->second.framebuffer;
+                    beginViews.assign(attachments.begin(), attachments.begin() + attachCount);
+                    attachmentBegin.attachmentCount = attachCount;
+                    attachmentBegin.pAttachments    = beginViews.data();
+                    imagelessBegin = true;
+                }
+            }
+
+            if (!imagelessBegin) {
+                VkFramebufferCreateInfo fbInfo{};
+                fbInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                fbInfo.renderPass      = rp;
+                fbInfo.attachmentCount = attachCount;
+                fbInfo.pAttachments    = attachments.data();
+                fbInfo.width           = renderExtent.width;
+                fbInfo.height          = renderExtent.height;
+                fbInfo.layers          = 1;
+                if (vkCreateFramebuffer(data->device, &fbInfo, nullptr, &fb) == VK_SUCCESS)
+                    ++data->deviceData->framebufferCount;
+
+                // A framebuffer of these particular views (no imageless
+                // framebuffers, or an attachment not made for one): destroyed
+                // with the command buffer. The render pass, by contrast, is
+                // owned by DeviceData::offscreenRenderPassCache (see above)
+                // and must NOT also be queued for per-command-buffer
+                // destruction, or the first frame to finish would destroy a
+                // handle every future frame still expects to find cached.
+                data->transientFramebuffers.push_back(fb);
+            }
         }
 
         // Collect clear values.
@@ -634,6 +720,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
 
         VkRenderPassBeginInfo rpBegin{};
         rpBegin.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpBegin.pNext                    = imagelessBegin ? &attachmentBegin : nullptr;
         rpBegin.renderPass               = rp;
         rpBegin.framebuffer              = fb;
         rpBegin.renderArea.offset        = { 0, 0 };

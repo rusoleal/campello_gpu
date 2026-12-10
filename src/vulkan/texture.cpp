@@ -256,6 +256,8 @@ std::shared_ptr<TextureView> Texture::createView(PixelFormat format,
     vh->format    = viewInfo.format;
     vh->width     = mipW;
     vh->height    = mipH;
+    vh->layerCount = (layerCount == VK_REMAINING_ARRAY_LAYERS) ? handle->arrayLayers - baseArrayLayer
+                                                               : layerCount;
     vh->owned     = true;
     vh->baseArrayLayer = baseArrayLayer;
     vh->baseMipLevel   = baseMipLevel;

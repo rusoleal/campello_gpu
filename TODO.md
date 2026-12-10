@@ -627,6 +627,19 @@
       flight), and `Raytracing.CreateTlasWithEmptyInstancesReturnsNull` fails on lavapipe
       (also locally, at v0.29.0). Fix these, then widen the CI filter.
 
+### Vulkan without dynamic rendering (Android, found 2026-12-10)
+- [x] A framebuffer per offscreen pass: imageless framebuffers, cached (0.41.0).
+- [ ] **Command buffers are freed and reallocated every frame.** On the Galaxy Tab S7 FE
+      (Adreno 618) drawing campello_fui's demo, after the framebuffer cache: the driver
+      allocates command-stream memory inside `vkCmdBeginRenderPass` (`gsl_memory_alloc_pure`,
+      kgsl ioctls: 45% of the raster thread) and `vkFreeCommandBuffers` returns it (25%).
+      Reuse each ring slot's command buffers (reset, not free) so that memory stays allocated.
+- [ ] Validation on the traditional path, with `CAMPELLO_GPU_VULKAN_RENDER_PASSES=1` or
+      `transient` on lavapipe (`RenderPassEncoder.*`, `TextureView.*`, before and after the
+      cache): `VUID-vkCmdBeginRenderPass-initialLayout-00897` (a render pass's initial
+      layout against the image's usage) and `VUID-VkImageMemoryBarrier-oldLayout-01211`
+      (shader-read layout on an image without sampled usage; also with dynamic rendering).
+
 ## External images (video and camera frames)
 
 Design: `copyExternalImageToTexture()` imports platform images zero-copy; codecs stay in the

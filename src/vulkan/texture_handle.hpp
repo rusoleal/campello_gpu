@@ -32,6 +32,16 @@ namespace systems::leal::campello_gpu {
         TextureType            textureType;
         uint64_t               allocatedSize;  // Actual GPU memory allocated
         DeviceData*            deviceData;     // For metrics tracking on destruction
+        // What an imageless framebuffer's attachment info must match exactly
+        // (see DeviceData::imagelessFramebufferCache). formatListed is set
+        // only by Device::createTexture() when imageless framebuffers are on:
+        // the image then carries a VkImageFormatListCreateInfo naming vkFormat.
+        // Imported images (AHardwareBuffer, dma-buf) leave it false and take
+        // the transient framebuffer path.
+        VkFormat               vkFormat     = VK_FORMAT_UNDEFINED;
+        VkImageUsageFlags      vkUsage      = 0;
+        VkImageCreateFlags     vkFlags      = 0;
+        bool                   formatListed = false;
     };
 
 }

@@ -91,6 +91,10 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND INTEGRATION_TEST_SOURCES platform/test_dmabuf.cpp)
     endif()
+    # Vulkan's traditional render pass path, forced on desktop GPUs.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+        list(APPEND INTEGRATION_TEST_SOURCES platform/test_render_pass_framebuffers.cpp)
+    endif()
     # test_device_present_race.cpp reaches into the internal metal-cpp
     # headers (src/metal/Metal.hpp, src/metal/common.hpp) to build a real
     # off-screen CAMetalDrawable -- Apple-only, matching its own #if
