@@ -835,6 +835,18 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
     auto data   = (CommandEncoderHandle *)this->native;
     auto src    = (BufferHandle *)source->native;
     auto dst    = (BufferHandle *)destination->native;
+    // Earlier copies in this command buffer must land before this one reads
+    // or overwrites what they wrote (a copy into a buffer, then out of it).
+    // Metal and WebGPU order the commands of an encoder; Vulkan doesn't, and
+    // compute passes only order themselves (beginComputePass, end()).
+    VkMemoryBarrier barrier{};
+    barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(data->commandBuffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
     VkBufferCopy region{ sourceOffset, destinationOffset, size };
     vkCmdCopyBuffer(data->commandBuffer, src->buffer, dst->buffer, 1, &region);
 }
