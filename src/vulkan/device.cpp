@@ -1,5 +1,6 @@
 #include <atomic>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -546,6 +547,8 @@ Device::~Device()
         if (deviceData->swapchainRenderPassClear != VK_NULL_HANDLE)
             vkDestroyRenderPass(deviceData->device, deviceData->swapchainRenderPassClear, nullptr);
 
+        for (auto& [key, cached] : deviceData->imagelessFramebufferCache)
+            vkDestroyFramebuffer(deviceData->device, cached.framebuffer, nullptr);
         for (auto& [key, rp] : deviceData->offscreenRenderPassCache)
             vkDestroyRenderPass(deviceData->device, rp, nullptr);
 
@@ -749,6 +752,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // Detect extension availability.
     bool hasAS  = false, hasRTP = false, hasDHO = false, hasDynRender = false;
     bool hasCoopMat = false, hasFloat16Int8 = false;
+    bool hasImagelessFramebuffer = false, hasImageFormatList = false;
 #if defined(__linux__) && !defined(__ANDROID__)
     bool hasExternalMemoryFd = false, hasExternalMemoryDmaBuf = false, hasDrmFormatModifier = false;
     bool hasPhysicalDeviceDrm = false;
@@ -763,6 +767,8 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         if (strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)        == 0) hasDynRender = true;
         if (strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)       == 0) hasCoopMat     = true;
         if (strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)      == 0) hasFloat16Int8 = true;
+        if (strcmp(e.extensionName, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)    == 0) hasImagelessFramebuffer = true;
+        if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)        == 0) hasImageFormatList = true;
 #if defined(__linux__) && !defined(__ANDROID__)
         if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)       == 0) hasExternalMemoryFd     = true;
         if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)  == 0) hasExternalMemoryDmaBuf = true;
@@ -871,7 +877,30 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
                       || (strstr(deviceProps.deviceName, "BDW") != nullptr)
                       || (strstr(deviceProps.deviceName, "CHV") != nullptr)
                       || (strstr(deviceProps.deviceName, "SKL") != nullptr && false); // placeholder
-    const bool hasDynRenderSupport = !isHasvk && (isVulkan13 || hasDynRender);
+    // CAMPELLO_GPU_VULKAN_RENDER_PASSES forces the traditional render pass
+    // path where dynamic rendering exists, to run what devices without it
+    // (most Android GPUs on Vulkan 1.1) run: =1 with imageless framebuffers
+    // where the device has them, =transient with a framebuffer per pass.
+    const char *forceRenderPasses = getenv("CAMPELLO_GPU_VULKAN_RENDER_PASSES");
+    const bool  forcedRenderPasses = forceRenderPasses && *forceRenderPasses && strcmp(forceRenderPasses, "0") != 0;
+    const bool  forcedTransientFramebuffers = forcedRenderPasses && strcmp(forceRenderPasses, "transient") == 0;
+    const bool hasDynRenderSupport = !isHasvk && !forcedRenderPasses && (isVulkan13 || hasDynRender);
+
+    // Imageless framebuffers, for the traditional path only: see
+    // DeviceData::imagelessFramebufferCache. Core in 1.2; before, the
+    // extension, which needs VK_KHR_image_format_list and VK_KHR_maintenance2
+    // (core in 1.1).
+    bool imagelessFramebufferSupported = false;
+    if (!hasDynRenderSupport && !forcedTransientFramebuffers &&
+        (isVulkan12Plus || (deviceProps.apiVersion >= VK_API_VERSION_1_1 && hasImagelessFramebuffer && hasImageFormatList))) {
+        VkPhysicalDeviceImagelessFramebufferFeatures imagelessQuery{};
+        imagelessQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.pNext = &imagelessQuery;
+        vkGetPhysicalDeviceFeatures2(gpu, &features2);
+        imagelessFramebufferSupported = imagelessQuery.imagelessFramebuffer == VK_TRUE;
+    }
 
     LOG_DEBUG("Vulkan %d.%d.%d — dynamic_rendering: %s (core13=%d, ext=%d, hasvk=%d)",
               VK_VERSION_MAJOR(deviceProps.apiVersion),
@@ -879,6 +908,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
               VK_VERSION_PATCH(deviceProps.apiVersion),
               hasDynRenderSupport ? "yes" : "NO (traditional render pass fallback)",
               isVulkan13, hasDynRender, (int)isHasvk);
+    LOG_DEBUG("Vulkan imageless framebuffers: %s", imagelessFramebufferSupported ? "yes" : "no");
 
     std::vector<const char *> deviceExtensions;
     // Not only when a startup surface exists: a headless device
@@ -918,8 +948,12 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     if (displayTimingSupported)
         deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     // Dynamic rendering is core in Vulkan 1.3; on older devices we need the extension.
-    if (!isVulkan13 && hasDynRender)
+    if (!isVulkan13 && hasDynRender && hasDynRenderSupport)
         deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    if (imagelessFramebufferSupported && !isVulkan12Plus) {
+        deviceExtensions.push_back(VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME);
+        deviceExtensions.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+    }
     if (rtSupported) {
         deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         deviceExtensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
@@ -1009,9 +1043,15 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     bdaFeatures.pNext = chainTail;
     if (rtSupported) chainTail = &rtpFeatures;
 
+    VkPhysicalDeviceImagelessFramebufferFeatures imagelessFeatures{};
+    imagelessFeatures.sType                = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+    imagelessFeatures.imagelessFramebuffer = VK_TRUE;
     if (hasDynRenderSupport) {
         dynRenderFeatures.pNext = chainTail;
         createInfo.pNext = &dynRenderFeatures;
+    } else if (imagelessFramebufferSupported) {
+        imagelessFeatures.pNext = chainTail;
+        createInfo.pNext = &imagelessFeatures;
     } else {
         createInfo.pNext = chainTail;
     }
@@ -1353,6 +1393,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         deviceData->pfnGetPastPresentationTiming = (PFN_vkGetPastPresentationTimingGOOGLE)
             vkGetDeviceProcAddr(toReturn, "vkGetPastPresentationTimingGOOGLE");
     }
+    deviceData->imagelessFramebuffers    = imagelessFramebufferSupported;
     deviceData->swapchainRenderPassClear = swapchainRenderPassClear;
     deviceData->swapchainRenderPassLoad  = swapchainRenderPassLoad;
     deviceData->swapchainFramebuffers    = std::move(swapchainFramebuffers);
@@ -1460,6 +1501,14 @@ std::shared_ptr<Texture> Device::createTexture(
     if (type == TextureType::ttCube || type == TextureType::ttCubeArray ||
         (type == TextureType::tt2d && depth >= 6))
         imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    // An imageless framebuffer's attachment must come from an image that
+    // lists its view formats (see DeviceData::imagelessFramebufferCache).
+    const VkFormat imageFormat = imageInfo.format;
+    VkImageFormatListCreateInfo formatList{};
+    formatList.sType           = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    formatList.viewFormatCount = 1;
+    formatList.pViewFormats    = &imageFormat;
+    if (deviceData->imagelessFramebuffers) imageInfo.pNext = &formatList;
 
     VkImage image;
     VkResult createImageResult = vkCreateImage(deviceData->device, &imageInfo, nullptr, &image);
@@ -1541,6 +1590,10 @@ std::shared_ptr<Texture> Device::createTexture(
     toReturn->usage          = usageMode;
     toReturn->textureType    = type;
     toReturn->deviceData     = deviceData;
+    toReturn->vkFormat       = imageFormat;
+    toReturn->vkUsage        = imageUsage;
+    toReturn->vkFlags        = imageInfo.flags;
+    toReturn->formatListed   = deviceData->imagelessFramebuffers;
     
     // Get the buffer's allocated size for memory tracking
     auto bufferHandle = (BufferHandle *)buffer->native;
@@ -2184,6 +2237,7 @@ ResourceCounters Device::getResourceCounters() {
     counters.bindGroupLayoutCount = deviceData->bindGroupLayoutCount.load();
     counters.pipelineLayoutCount = deviceData->pipelineLayoutCount.load();
     counters.querySetCount = deviceData->querySetCount.load();
+    counters.framebufferCount = deviceData->framebufferCount.load();
     
     return counters;
 }

@@ -213,6 +213,27 @@ void CommandEncoder::copyBufferToBuffer(
                                   src->resource, sourceOffset, size);
 }
 
+// The copies below transition one subresource COMMON -> COPY_* -> COMMON,
+// while TextureHandle::currentState is one state for every subresource
+// (render passes and bind groups transition ALL_SUBRESOURCES). Bring the
+// whole texture to COMMON first, so the copy's barriers start from its real
+// state and currentState stays true. A renderTarget-usage texture is
+// created in RENDER_TARGET, and a rendered one is left shader-readable:
+// declaring COMMON for either was a before-state mismatch, and the
+// environment cube (each face copied into mip 0, then generateMipmaps(),
+// which trusted currentState) baked black lighting on an Intel GPU.
+static void transitionToCommon(ID3D12GraphicsCommandList* list, TextureHandle* th) {
+    if (!th || !th->resource || th->currentState == D3D12_RESOURCE_STATE_COMMON) return;
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource   = th->resource;
+    barrier.Transition.StateBefore = th->currentState;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    list->ResourceBarrier(1, &barrier);
+    th->currentState = D3D12_RESOURCE_STATE_COMMON;
+}
+
 void CommandEncoder::copyBufferToTexture(
     std::shared_ptr<Buffer>  source,
     uint64_t                 sourceOffset,
@@ -225,6 +246,7 @@ void CommandEncoder::copyBufferToTexture(
     auto* h   = static_cast<CommandEncoderHandle*>(native);
     auto* src = static_cast<BufferHandle*>(source->native);
     auto* dst = static_cast<TextureHandle*>(destination->native);
+    transitionToCommon(h->cmdList, dst);
 
     D3D12_RESOURCE_DESC texDesc = dst->resource->GetDesc();
 
@@ -334,6 +356,7 @@ void CommandEncoder::copyTextureToBuffer(
     auto* h   = static_cast<CommandEncoderHandle*>(native);
     auto* src = static_cast<TextureHandle*>(source->native);
     auto* dst = static_cast<BufferHandle*>(destination->native);
+    transitionToCommon(h->cmdList, src);
 
     // Get the texture description to calculate the footprint
     D3D12_RESOURCE_DESC texDesc = src->resource->GetDesc();
@@ -394,6 +417,8 @@ void CommandEncoder::copyTextureToTexture(
     auto* h   = static_cast<CommandEncoderHandle*>(native);
     auto* src = static_cast<TextureHandle*>(source->native);
     auto* dst = static_cast<TextureHandle*>(destination->native);
+    transitionToCommon(h->cmdList, src);
+    transitionToCommon(h->cmdList, dst);
 
     D3D12_RESOURCE_DESC srcDesc = src->resource->GetDesc();
     D3D12_RESOURCE_DESC dstDesc = dst->resource->GetDesc();

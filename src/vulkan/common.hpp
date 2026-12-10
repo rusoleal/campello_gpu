@@ -173,6 +173,53 @@ namespace systems::leal::campello_gpu {
         }
     };
 
+    /**
+     * @brief Key for DeviceData::imagelessFramebufferCache: everything an
+     * imageless framebuffer (VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)
+     * is made from. No image views: those are given at vkCmdBeginRenderPass,
+     * so one framebuffer serves every set of views with these properties.
+     */
+    struct ImagelessFramebufferKey {
+        struct Attachment {
+            VkImageUsageFlags  usage;
+            VkImageCreateFlags flags;
+            uint32_t           width;
+            uint32_t           height;
+            uint32_t           layerCount;
+            VkFormat           format;
+            bool operator==(const Attachment& o) const noexcept {
+                return usage == o.usage && flags == o.flags && width == o.width &&
+                       height == o.height && layerCount == o.layerCount && format == o.format;
+            }
+        };
+        VkRenderPass            renderPass = VK_NULL_HANDLE;
+        uint32_t                width      = 0;
+        uint32_t                height     = 0;
+        std::vector<Attachment> attachments;
+
+        bool operator==(const ImagelessFramebufferKey& o) const noexcept {
+            return renderPass == o.renderPass && width == o.width && height == o.height &&
+                   attachments == o.attachments;
+        }
+    };
+
+    struct ImagelessFramebufferKeyHash {
+        size_t operator()(const ImagelessFramebufferKey& k) const noexcept {
+            size_t h = std::hash<uint64_t>{}((uint64_t)k.renderPass);
+            h = h * 31 + k.width;
+            h = h * 31 + k.height;
+            for (const auto& a : k.attachments) {
+                h = h * 31 + a.usage;
+                h = h * 31 + a.flags;
+                h = h * 31 + a.width;
+                h = h * 31 + a.height;
+                h = h * 31 + a.layerCount;
+                h = h * 31 + (size_t)a.format;
+            }
+            return h;
+        }
+    };
+
     struct DeviceData {
         VkDevice                  device;
         VkQueue                   graphicsQueue;
@@ -422,6 +469,32 @@ namespace systems::leal::campello_gpu {
         // (see Device::~Device()).
         std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKeyHash> offscreenRenderPassCache;
 
+        // Framebuffers for the traditional render pass path, reused across
+        // passes. A framebuffer names its image views, and callers make a new
+        // view for nearly every pass (campello_widgets does), so a cache keyed
+        // by views would never hit: every offscreen pass created and later
+        // destroyed a VkFramebuffer. On a Galaxy Tab S7 FE (Adreno, Vulkan
+        // 1.1, no dynamic rendering) vkCreateFramebuffer was half of
+        // campello_widgets' raster thread. An imageless framebuffer
+        // (VK_KHR_imageless_framebuffer, core in 1.2) names only its
+        // attachments' properties, and takes the views at
+        // vkCmdBeginRenderPass, so it can be cached like the render passes
+        // above. imagelessFramebuffers says whether the device has it (set at
+        // device creation, only when dynamic rendering is missing). Entries
+        // unused for kFramebufferMaxAge rings are destroyed by
+        // beginFrameRing(), so passes of ever-changing sizes don't pile up.
+        bool imagelessFramebuffers = false;
+        struct CachedFramebuffer {
+            VkFramebuffer framebuffer = VK_NULL_HANDLE;
+            uint64_t      lastUsedRing = 0;
+        };
+        std::unordered_map<ImagelessFramebufferKey, CachedFramebuffer, ImagelessFramebufferKeyHash>
+                 imagelessFramebufferCache;
+        uint64_t ringCount = 0; ///< beginFrameRing() calls so far.
+        /// ResourceCounters::framebufferCount: cached plus transient.
+        std::atomic<uint32_t> framebufferCount{0};
+        static constexpr uint64_t kFramebufferMaxAge = 240;
+
         // Resource counters
         std::atomic<uint32_t> bufferCount{0};
         std::atomic<uint32_t> textureCount{0};
@@ -629,6 +702,21 @@ namespace systems::leal::campello_gpu {
                 if (pd.view   != VK_NULL_HANDLE) vkDestroyImageView(device, pd.view, nullptr);
                 if (pd.image  != VK_NULL_HANDLE) vkDestroyImage(device, pd.image, nullptr);
                 if (pd.memory != VK_NULL_HANDLE) vkFreeMemory(device, pd.memory, nullptr);
+            }
+            // Every submission older than this ring's is done (the wait
+            // above), so a framebuffer unused for kFramebufferMaxAge rings
+            // is no longer referenced by the GPU.
+            ++ringCount;
+            if (ringCount % 64 == 0) {
+                for (auto it = imagelessFramebufferCache.begin(); it != imagelessFramebufferCache.end();) {
+                    if (ringCount - it->second.lastUsedRing > kFramebufferMaxAge) {
+                        vkDestroyFramebuffer(device, it->second.framebuffer, nullptr);
+                        --framebufferCount;
+                        it = imagelessFramebufferCache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
             currentFrameGen = nextGen;
             return nextGen;

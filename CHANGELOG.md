@@ -4,6 +4,29 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-10
+
+### Changed
+- **Vulkan without dynamic rendering reuses its framebuffers** (most Android GPUs on Vulkan 1.1). `beginRenderPass()` created a `VkFramebuffer` for every offscreen pass, destroyed with the command buffer, because a framebuffer names its image views and callers make a new view for nearly every pass. On a Galaxy Tab S7 FE (Adreno 618), `vkCreateFramebuffer` was half of campello_widgets' raster thread drawing an FUI screen; now 3%. Devices with imageless framebuffers (`VK_KHR_imageless_framebuffer`, core in 1.2; the Adreno has it) get one framebuffer per kind of pass (render pass, size, attachment formats and usage), which takes its views at `vkCmdBeginRenderPass`, and is cached in the device. Framebuffers unused for 240 command encoders (frames, for most apps) are destroyed. On those devices `createTexture()` images list their format (`VkImageFormatListCreateInfo`), as imageless attachments must. Imported images (AHardwareBuffer, dma-buf), swapchain images and views of another format keep a framebuffer per pass.
+
+### Added
+- **`ResourceCounters::framebufferCount`**: framebuffers `beginRenderPass()` made that are still alive (Vulkan without dynamic rendering; 0 elsewhere).
+- **`CAMPELLO_GPU_VULKAN_RENDER_PASSES`**, an environment variable read at device creation: forces Vulkan's traditional render pass path where dynamic rendering exists, to run on a desktop what Android GPUs run. `1` with imageless framebuffers where the device has them, `transient` with a framebuffer per pass.
+- Tests: `VulkanRenderPasses.*` (Linux, Android), run in CI on lavapipe with validation.
+
+## [0.40.5] - 2026-12-08
+
+### Fixed
+- **D3D12: texture copies start from the texture's real state.** `copyBufferToTexture()`, `copyTextureToBuffer()` and `copyTextureToTexture()` declared the subresource they copy to be in COMMON. A render target is created in RENDER_TARGET, and a rendered texture is left shader-readable, so those barriers were invalid. The copies also left the subresource in COMMON while the tracked state still said otherwise, so `generateMipmaps()` after copies in the same command buffer started from the wrong state. That is how campello_renderer builds its environment cube. The copies now bring the whole texture to COMMON first. Test: `CommandEncoder.GenerateMipmapsAfterCopiesInOneCommandBuffer`.
+
+### Added
+- **D3D12: `validationErrorCount()` counts the debug layer's ERROR and CORRUPTION messages** in debug builds, read at each `submit()`. It returned 0, so tests couldn't catch D3D12 validation errors.
+
+## [0.40.4] - 2026-12-08
+
+### Fixed
+- **WebGPU: `generateMipmaps()` fills cubes, cube arrays and 2D arrays**, each layer (a cube's faces) with its own chain, through 2D views. It only did single-layer 2D textures and returned false for the rest, so a cube's mips stayed empty: campello_renderer's environment bake read black from them. As on D3D12, the texture needs `TextureUsage::renderTarget`. Test: `CommandEncoder.GenerateMipmapsFillsEveryFaceOfACube`.
+
 ## [0.40.3] - 2026-12-07
 
 ### Fixed

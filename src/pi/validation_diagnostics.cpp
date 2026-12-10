@@ -1,9 +1,8 @@
 #include <campello_gpu/validation_diagnostics.hpp>
 
-// Fallback for backends without a validation-error source (Metal, DirectX)
-// -- see validation_diagnostics.hpp's doc comment. The Vulkan backend
-// provides its own definitions in src/vulkan/device.cpp, and the WebGPU
-// backend in src/webgpu/device.cpp.
+// Fallback for backends without a validation-error source (Metal) -- see
+// validation_diagnostics.hpp's doc comment. The Vulkan, WebGPU and DirectX
+// backends provide their own definitions in their device.cpp.
 
 namespace systems::leal::campello_gpu {
 

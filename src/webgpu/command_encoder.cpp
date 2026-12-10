@@ -1,4 +1,5 @@
 #include <campello_gpu/command_encoder.hpp>
+#include <algorithm>
 #include <campello_gpu/command_buffer.hpp>
 #include <campello_gpu/buffer.hpp>
 #include <campello_gpu/texture.hpp>
@@ -483,9 +484,12 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
     auto* texHandle = static_cast<TextureHandle*>(texture->native);
     if (!handle->deviceData || !texHandle->texture) return false;
 
-    // Only 2D textures with multiple mip levels are supported
+    // 2D textures (arrays too), cubes and cube arrays: each layer (a cube's
+    // faces) is downsampled on its own, through 2D views of it.
     if (texHandle->mipLevels <= 1) return false;
-    if (texHandle->textureType != TextureType::tt2d) return false;
+    const TextureType type = texHandle->textureType;
+    if (type != TextureType::tt2d && type != TextureType::ttCube && type != TextureType::ttCubeArray) return false;
+    const uint32_t layers = std::max(texHandle->arrayLayers, 1u);
 
     // Must have both render target and texture binding usage
     bool hasRenderTarget = (static_cast<uint32_t>(texHandle->usage) & static_cast<uint32_t>(TextureUsage::renderTarget)) != 0;
@@ -530,6 +534,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
 
     bool anyMipGenerated = false;
 
+    for (uint32_t layer = 0; layer < layers; layer++)
     for (uint32_t mip = 1; mip < texHandle->mipLevels; mip++) {
         uint32_t srcMip = mip - 1;
 
@@ -539,7 +544,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
         dstViewDesc.dimension = WGPUTextureViewDimension_2D;
         dstViewDesc.baseMipLevel = mip;
         dstViewDesc.mipLevelCount = 1;
-        dstViewDesc.baseArrayLayer = 0;
+        dstViewDesc.baseArrayLayer = layer;
         dstViewDesc.arrayLayerCount = 1;
         dstViewDesc.aspect = WGPUTextureAspect_All;
         WGPUTextureView dstView = wgpuTextureCreateView(texHandle->texture, &dstViewDesc);
@@ -551,7 +556,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
         srcViewDesc.dimension = WGPUTextureViewDimension_2D;
         srcViewDesc.baseMipLevel = srcMip;
         srcViewDesc.mipLevelCount = 1;
-        srcViewDesc.baseArrayLayer = 0;
+        srcViewDesc.baseArrayLayer = layer;
         srcViewDesc.arrayLayerCount = 1;
         srcViewDesc.aspect = WGPUTextureAspect_All;
         WGPUTextureView srcView = wgpuTextureCreateView(texHandle->texture, &srcViewDesc);

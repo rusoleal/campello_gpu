@@ -18,8 +18,10 @@ CommandBuffer::~CommandBuffer() {
         vkFreeMemory(data->device, data->stagingMemories[i], nullptr);
         vkDestroyBuffer(data->device, data->stagingBuffers[i], nullptr);
     }
-    for (auto fb : data->transientFramebuffers)
+    for (auto fb : data->transientFramebuffers) {
         vkDestroyFramebuffer(data->device, fb, nullptr);
+        if (data->deviceData) --data->deviceData->framebufferCount;
+    }
     for (auto rp : data->transientRenderPasses)
         vkDestroyRenderPass(data->device, rp, nullptr);
     if (data->deviceData && data->commandPool == data->deviceData->commandPool) {

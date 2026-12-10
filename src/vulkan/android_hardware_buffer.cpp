@@ -668,6 +668,7 @@ namespace systems::leal::campello_gpu {
         VkFramebuffer framebuffer = recordCopy(d, e->commandBuffer, *import, t, uvTransform);
         if (!framebuffer) return false;
         e->transientFramebuffers.push_back(framebuffer);
+        ++d->framebufferCount;  // CommandBuffer's destructor counts it down
         e->retainedUntilComplete.push_back(import);
         return true;
     }

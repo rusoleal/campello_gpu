@@ -214,11 +214,14 @@ namespace systems::leal::campello_gpu
          *
          * Computes the full mip chain by downsampling from mip 0 into all
          * subsequent mip levels. The texture must have been created with
-         * mipLevels > 1.
+         * mipLevels > 1. Every layer of an array or cube texture (each face)
+         * gets its own chain.
          *
          * On Metal this uses the native blit encoder. On Vulkan this uses
-         * vkCmdBlitImage with linear filtering. On D3D12 this is currently
-         * not implemented and returns without action.
+         * vkCmdBlitImage with linear filtering. On D3D12 and WebGPU it
+         * renders each mip from the one above, so the texture also needs
+         * TextureUsage::renderTarget there (and a filterable colour format);
+         * without it this returns false and leaves the mips as they were.
          *
          * @param texture The texture to generate mipmaps for.
          */
