@@ -89,7 +89,7 @@ jobs:
           ./build/tests/campello_gpu_universal_tests
 
       - name: Run integration tests (lavapipe)
-        # Only the Surface tests for now. Like the universal step, this used
+        # Only the Surface and VulkanRenderPasses tests for now. Like the universal step, this used
         # `ctest -R campello_gpu_integration_tests`, which matched nothing.
         # The full suite on lavapipe + validation segfaults and has failures
         # that were never seen here (see TODO.md, "Linux CI"); widen the
@@ -103,7 +103,7 @@ jobs:
           test -f "$VK_ICD_FILENAMES" || { echo "lavapipe ICD not found"; exit 1; }
           # Xvfb gives the X11 Surface tests a display; the Wayland ones skip.
           xvfb-run -a -s "-screen 0 1280x800x24" \
-            ./build/tests/campello_gpu_integration_tests --gtest_filter='Surface.*' | tee it.log
+            ./build/tests/campello_gpu_integration_tests --gtest_filter='Surface.*:VulkanRenderPasses.*' | tee it.log
           # A missing device or display shows up as skips, not failures.
           if grep -qE "no GPU device|no X display" it.log; then
             echo "Surface tests skipped: no lavapipe device or no X display"; exit 1

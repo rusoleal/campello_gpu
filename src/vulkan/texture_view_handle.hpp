@@ -15,6 +15,7 @@ namespace systems::leal::campello_gpu {
         VkFormat    format = VK_FORMAT_UNDEFINED; ///< Format of the imageView.
         uint32_t    width  = 0;
         uint32_t    height = 0;
+        uint32_t    layerCount = 1; ///< Array layers the view covers (an imageless framebuffer's attachment info needs it).
         bool        owned; ///< If true this object owns imageView and must destroy it.
         // Owning texture, set by Texture::createView(). Lets beginRenderPass()/end()
         // write back the layout an offscreen pass leaves the image in, so later calls

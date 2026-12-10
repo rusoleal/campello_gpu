@@ -48,6 +48,11 @@ struct ResourceCounters {
     uint32_t bindGroupLayoutCount = 0;
     uint32_t pipelineLayoutCount = 0;
     uint32_t querySetCount = 0;
+    /// Framebuffers that beginRenderPass() made and that are still alive
+    /// (Vulkan without dynamic rendering only; 0 elsewhere). With imageless
+    /// framebuffers these are reused, one per kind of pass; without, one per
+    /// pass until the GPU is done with it.
+    uint32_t framebufferCount = 0;
 };
 
 /**
