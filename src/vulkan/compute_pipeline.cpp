@@ -20,5 +20,6 @@ ComputePipeline::~ComputePipeline() {
 }
 
 WorkgroupSize ComputePipeline::getWorkgroupSize() const {
+    if (declaredSize.x != 0) return declaredSize;
     return {1, 1, 1};
 }

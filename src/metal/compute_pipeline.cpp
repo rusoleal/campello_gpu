@@ -12,6 +12,7 @@ ComputePipeline::~ComputePipeline() {
 }
 
 WorkgroupSize ComputePipeline::getWorkgroupSize() const {
+    if (declaredSize.x != 0) return declaredSize;
     if (native == nullptr)
         return {1, 1, 1};
     auto *pso = static_cast<MTL::ComputePipelineState *>(native);

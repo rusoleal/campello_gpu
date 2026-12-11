@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 #include <campello_gpu/constants/pixel_format.hpp>
 
 namespace systems::leal::campello_gpu
@@ -67,6 +68,13 @@ namespace systems::leal::campello_gpu
      *
      * Destroy every surface before its `Device`.
      */
+    /** @brief When a presented frame reached the display (see Surface::getPastPresentTimings()). */
+    struct PresentTiming
+    {
+        uint32_t presentId           = 0;  ///< The id given with Surface::setNextPresentId()
+        uint64_t actualPresentTimeNs = 0;  ///< Android: CLOCK_MONOTONIC (std::chrono::steady_clock) nanoseconds
+    };
+
     class Surface
     {
     private:
@@ -118,6 +126,59 @@ namespace systems::leal::campello_gpu
          * ignored.
          */
         void resize(uint32_t width, uint32_t height);
+
+        /**
+         * @brief Asks for front-buffer rendering: one image that is both
+         *        rendered into and scanned out by the display.
+         *
+         * Normal presentation queues finished images, and the display shows
+         * each one only after the ones before it: with FIFO and 3 images,
+         * 1–2 display refreshes after `submit()`. In front-buffer mode
+         * there is no queue. Each present asks the display to refresh from
+         * the shared image, so what was drawn shows on the next scan-out
+         * pass. This is the technique behind low-latency stylus inking.
+         *
+         * Frames are still drawn into a separate image, and copied into the
+         * shared one in a single step once complete, so the display never
+         * shows a half-drawn frame. The trade-off is tearing: the display can
+         * scan out during that copy, showing the new frame above some line
+         * and the previous one below it for one refresh. That is invisible
+         * when each frame changes little (adding ink) and visible with large
+         * changes (scrolling, animations). The copy costs one full-surface
+         * image copy per frame.
+         *
+         * Takes effect on the next `acquireNextTexture()`, which rebuilds the
+         * swapchain. Vulkan on Android only (`VK_KHR_shared_presentable_image`,
+         * shared demand-refresh mode). Where it is unsupported the request is
+         * ignored and `isFrontBufferRendering()` stays false.
+         */
+        void setFrontBufferRendering(bool enabled);
+
+        /**
+         * @brief Whether the current swapchain really is front-buffered
+         *        (see `setFrontBufferRendering()`).
+         */
+        bool isFrontBufferRendering() const noexcept;
+
+        /**
+         * @brief Whether this surface reports when frames reach the display
+         *        (`getPastPresentTimings()`). Vulkan with
+         *        `VK_GOOGLE_display_timing` (Android) only.
+         */
+        bool supportsPresentTiming() const noexcept;
+
+        /**
+         * @brief Tags the next `schedulePresent()` with `id` (non-zero), to
+         *        find its display time later in `getPastPresentTimings()`.
+         */
+        void setNextPresentId(uint32_t id);
+
+        /**
+         * @brief Display times of tagged presents that have reached the
+         *        display since the last call, oldest first. Call it on the
+         *        thread that presents this surface. Empty when unsupported.
+         */
+        std::vector<PresentTiming> getPastPresentTimings();
 
         /** @brief Current swapchain image width in physical pixels. */
         uint32_t getWidth() const noexcept;

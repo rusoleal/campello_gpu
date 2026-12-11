@@ -14,6 +14,7 @@ ComputePipeline::~ComputePipeline() {
 }
 
 WorkgroupSize ComputePipeline::getWorkgroupSize() const {
+    if (declaredSize.x != 0) return declaredSize;
     // DirectX 12 respects the [numthreads(x,y,z)] declared in HLSL.
     // campello_nn's shaders currently declare [numthreads(1,1,1)].
     return {1, 1, 1};

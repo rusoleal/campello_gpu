@@ -8,10 +8,11 @@ namespace systems::leal::campello_gpu
     /**
      * @brief Size of a single compute threadgroup for a compiled pipeline.
      *
-     * On most backends this reflects the shader's declared local workgroup size.
-     * On Metal it reflects the thread execution width the backend will use when
-     * dispatching, because the Metal encoder currently ignores the shader-declared
-     * threadgroup size.
+     * When the pipeline's `ComputeDescriptor::workgroupSize` was given, this is
+     * that size, on every backend, and Metal dispatches workgroups of it.
+     * Otherwise Metal reports the thread execution width it dispatches with
+     * (it can't see the size a shader declares), and the other backends report
+     * {1, 1, 1}.
      */
     struct WorkgroupSize
     {
@@ -42,6 +43,7 @@ namespace systems::leal::campello_gpu
         friend class Device;
         friend class ComputePassEncoder;
         void *native;
+        WorkgroupSize declaredSize{0, 0, 0};  // ComputeDescriptor::workgroupSize
 
         ComputePipeline(void *data);
 

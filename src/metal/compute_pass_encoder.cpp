@@ -14,10 +14,11 @@ using namespace systems::leal::campello_gpu;
 struct MetalComputeEncoderData {
     MTL::ComputeCommandEncoder *encoder;
     MTL::ComputePipelineState  *currentPipeline;
+    MTL::Size                   threadsPerGroup;  // the pipeline's declared size, or its execution width
     bool                        ended = false;
 
     MetalComputeEncoderData(MTL::ComputeCommandEncoder *enc)
-        : encoder(enc), currentPipeline(nullptr) {}
+        : encoder(enc), currentPipeline(nullptr), threadsPerGroup(MTL::Size::Make(1, 1, 1)) {}
 };
 
 ComputePassEncoder::ComputePassEncoder(void *pd) {
@@ -43,21 +44,19 @@ void ComputePassEncoder::dispatchWorkgroups(uint64_t workgroupCountX,
                                             uint64_t workgroupCountZ) {
     auto *data = static_cast<MetalComputeEncoderData *>(native);
     if (!data->currentPipeline) return;
-    NS::UInteger threadGroupSize = data->currentPipeline->threadExecutionWidth();
     data->encoder->dispatchThreadgroups(
         MTL::Size::Make(workgroupCountX, workgroupCountY, workgroupCountZ),
-        MTL::Size::Make(threadGroupSize, 1, 1));
+        data->threadsPerGroup);
 }
 
 void ComputePassEncoder::dispatchWorkgroupsIndirect(std::shared_ptr<Buffer> indirectBuffer,
                                                     uint64_t indirectOffset) {
     auto *data = static_cast<MetalComputeEncoderData *>(native);
     if (!data->currentPipeline) return;
-    NS::UInteger threadGroupSize = data->currentPipeline->threadExecutionWidth();
     data->encoder->dispatchThreadgroups(
         static_cast<MTL::Buffer *>(indirectBuffer->native),
         indirectOffset,
-        MTL::Size::Make(threadGroupSize, 1, 1));
+        data->threadsPerGroup);
 }
 
 void ComputePassEncoder::end() {
@@ -100,5 +99,7 @@ void ComputePassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup>
 void ComputePassEncoder::setPipeline(std::shared_ptr<ComputePipeline> pipeline) {
     auto *data = static_cast<MetalComputeEncoderData *>(native);
     data->currentPipeline = static_cast<MTL::ComputePipelineState *>(pipeline->native);
+    const WorkgroupSize wg = pipeline->getWorkgroupSize();  // declared, or the execution width
+    data->threadsPerGroup = MTL::Size::Make(wg.x, wg.y, wg.z);
     data->encoder->setComputePipelineState(data->currentPipeline);
 }

@@ -86,6 +86,30 @@ namespace systems::leal::campello_gpu {
         // acquireNextTexture(), on the surface's own thread.
         std::atomic<bool> needsRecreate{false};
 
+        // Front-buffer rendering (Surface::setFrontBufferRendering()).
+        //
+        // frontBufferRequested: what the app asked for. sharedPresent: the
+        // current swapchain is one shared presentable image, scanned out
+        // while the app writes it. Frames are not drawn into it directly: a
+        // frame is many draws, and the display would show the ones done so
+        // far (a background without the widgets on it). They are drawn into
+        // backImage, which acquireNextTexture() hands out; after each frame's
+        // command buffer, copyCmds copy it into the shared image in one step
+        // (copyCmds[0] the first time, when the shared image is still
+        // UNDEFINED; then copyCmds[1]). sharedTransitioned: the first copy
+        // has been submitted.
+        bool              frontBufferRequested = false;
+        std::atomic<bool> sharedPresent{false};
+        std::atomic<bool> sharedTransitioned{false};
+        VkImage           backImage  = VK_NULL_HANDLE;
+        VkDeviceMemory    backMemory = VK_NULL_HANDLE;
+        VkImageView       backView   = VK_NULL_HANDLE;
+        VkCommandPool     copyPool   = VK_NULL_HANDLE;
+        VkCommandBuffer   copyCmds[2] = {};
+
+        // Surface::setNextPresentId(): the id for the next schedulePresent().
+        uint32_t          nextPresentId = 0;
+
 #ifdef __ANDROID__
         ANativeWindow* window = nullptr;  ///< ANativeWindow_acquire()'d.
 #endif
@@ -100,6 +124,7 @@ namespace systems::leal::campello_gpu {
         std::shared_ptr<SurfaceData> surface;
         uint32_t image = 0;
         uint32_t slot  = 0;
+        uint32_t presentId = 0;  ///< VK_GOOGLE_display_timing presentID (0 = none)
     };
 
     /**

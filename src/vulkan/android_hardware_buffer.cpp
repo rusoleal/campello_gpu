@@ -677,6 +677,121 @@ namespace systems::leal::campello_gpu {
         return ((DeviceData *)native)->ahbImportEnabled;
     }
 
+    std::shared_ptr<Texture> Device::createTextureFromAHardwareBuffer(AHardwareBuffer *buffer, TextureUsage usage) {
+        auto *d = (DeviceData *)native;
+        if (!d->ahbImportEnabled || !buffer) return nullptr;
+        static auto getProperties = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+            vkGetDeviceProcAddr(d->device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        if (!getProperties) return nullptr;
+
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(buffer, &desc);
+        if (desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM || desc.layers != 1) {
+            LOG_ERROR("createTextureFromAHardwareBuffer: the buffer must be single-layer R8G8B8A8_UNORM");
+            return nullptr;
+        }
+        VkAndroidHardwareBufferFormatPropertiesANDROID format{};
+        format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+        VkAndroidHardwareBufferPropertiesANDROID props{};
+        props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+        props.pNext = &format;
+        if (getProperties(d->device, buffer, &props) != VK_SUCCESS || format.format != VK_FORMAT_R8G8B8A8_UNORM) {
+            LOG_ERROR("createTextureFromAHardwareBuffer: vkGetAndroidHardwareBufferPropertiesANDROID failed");
+            return nullptr;
+        }
+
+        VkImageUsageFlags imageUsage = 0;
+        if ((int)usage & (int)TextureUsage::copySrc)        imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if ((int)usage & (int)TextureUsage::copyDst)        imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if ((int)usage & (int)TextureUsage::renderTarget)   imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if ((int)usage & (int)TextureUsage::textureBinding) imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+
+        VkExternalMemoryImageCreateInfo externalImage{};
+        externalImage.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        externalImage.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+        VkImageCreateInfo imageInfo{};
+        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.pNext = &externalImage;
+        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+        imageInfo.extent = {desc.width, desc.height, 1};
+        imageInfo.mipLevels = 1;
+        imageInfo.arrayLayers = 1;
+        imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imageInfo.usage = imageUsage;
+        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage image = VK_NULL_HANDLE;
+        if (vkCreateImage(d->device, &imageInfo, nullptr, &image) != VK_SUCCESS) {
+            LOG_ERROR("createTextureFromAHardwareBuffer: vkCreateImage failed");
+            return nullptr;
+        }
+
+        // The imported memory holds its own reference to the buffer until
+        // it is freed (with the texture).
+        VkImportAndroidHardwareBufferInfoANDROID importInfo{};
+        importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+        importInfo.buffer = buffer;
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.pNext = &importInfo;
+        dedicated.image = image;
+        VkMemoryAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc.pNext = &dedicated;
+        alloc.allocationSize = props.allocationSize;
+        alloc.memoryTypeIndex = 0;
+        while (alloc.memoryTypeIndex < 32 && !(props.memoryTypeBits & (1u << alloc.memoryTypeIndex)))
+            ++alloc.memoryTypeIndex;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (alloc.memoryTypeIndex >= 32 || vkAllocateMemory(d->device, &alloc, nullptr, &memory) != VK_SUCCESS ||
+            vkBindImageMemory(d->device, image, memory, 0) != VK_SUCCESS) {
+            LOG_ERROR("createTextureFromAHardwareBuffer: memory import failed");
+            if (memory) vkFreeMemory(d->device, memory, nullptr);
+            vkDestroyImage(d->device, image, nullptr);
+            return nullptr;
+        }
+
+        VkImageViewCreateInfo viewInfo{};
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewInfo.image = image;
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+        viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(d->device, &viewInfo, nullptr, &view) != VK_SUCCESS) {
+            vkFreeMemory(d->device, memory, nullptr);
+            vkDestroyImage(d->device, image, nullptr);
+            return nullptr;
+        }
+
+        auto *t = new TextureHandle();
+        t->device         = d->device;
+        t->physicalDevice = d->physicalDevice;
+        t->commandPool    = d->uploadCommandPool;
+        t->graphicsQueue  = d->graphicsQueue;
+        t->buffer         = nullptr;  // no CPU staging path
+        t->image          = image;
+        t->imageMemory    = memory;
+        t->defaultView    = view;
+        t->currentLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
+        t->width          = desc.width;
+        t->height         = desc.height;
+        t->depth          = 1;
+        t->arrayLayers    = 1;
+        t->mipLevels      = 1;
+        t->samples        = 1;
+        t->pixelFormat    = PixelFormat::rgba8unorm;
+        t->usage          = usage;
+        t->textureType    = TextureType::tt2d;
+        t->deviceData     = d;
+        t->allocatedSize  = props.allocationSize;
+        d->textureCount++;
+        d->textureBytes.fetch_add(t->allocatedSize);
+        return std::shared_ptr<Texture>(new Texture(t));
+    }
+
     bool Device::copyAHardwareBufferToTexture(AHardwareBuffer *source, std::shared_ptr<Texture> target,
                                               const float uvTransform[6]) {
         auto *d = (DeviceData *)native;

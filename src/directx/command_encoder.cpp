@@ -288,6 +288,62 @@ void CommandEncoder::copyBufferToTexture(
     h->cmdList->ResourceBarrier(1, &barrier);
 }
 
+void CommandEncoder::copyBufferToTextureRegion(
+    std::shared_ptr<Buffer>  source,
+    uint64_t                 sourceOffset,
+    uint64_t                 bytesPerRow,
+    std::shared_ptr<Texture> destination,
+    uint32_t                 mipLevel,
+    uint32_t                 arrayLayer,
+    uint32_t                 x,
+    uint32_t                 y,
+    uint32_t                 width,
+    uint32_t                 height)
+{
+    if (!native || !source || !destination || !source->native || !destination->native) return;
+    if (width == 0 || height == 0 || bytesPerRow == 0) return;
+    auto* h   = static_cast<CommandEncoderHandle*>(native);
+    auto* src = static_cast<BufferHandle*>(source->native);
+    auto* dst = static_cast<TextureHandle*>(destination->native);
+
+    D3D12_RESOURCE_DESC texDesc = dst->resource->GetDesc();
+    UINT subresource = CalcSubresource(mipLevel, arrayLayer, 0,
+        texDesc.MipLevels, texDesc.DepthOrArraySize);
+
+    // The source footprint describes just the rectangle.
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    footprint.Offset             = sourceOffset;
+    footprint.Footprint.Format   = texDesc.Format;
+    footprint.Footprint.Width    = width;
+    footprint.Footprint.Height   = height;
+    footprint.Footprint.Depth    = 1;
+    footprint.Footprint.RowPitch = static_cast<UINT>(bytesPerRow);
+
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource   = dst->resource;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.Subresource = subresource;
+    h->cmdList->ResourceBarrier(1, &barrier);
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+    srcLoc.pResource       = src->resource;
+    srcLoc.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    srcLoc.PlacedFootprint = footprint;
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+    dstLoc.pResource        = dst->resource;
+    dstLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = subresource;
+
+    h->cmdList->CopyTextureRegion(&dstLoc, x, y, 0, &srcLoc, nullptr);
+
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+    h->cmdList->ResourceBarrier(1, &barrier);
+}
+
 void CommandEncoder::copyTextureToBuffer(
     std::shared_ptr<Texture> source,
     uint32_t mipLevel,

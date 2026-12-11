@@ -130,6 +130,10 @@ namespace systems::leal::campello_gpu {
 
 } // namespace systems::leal::campello_gpu
 
+// Whether the instance enabled VK_KHR_get_surface_capabilities2 (set when the
+// instance is created, read when devices are created).
+static bool g_hasSurfaceCapabilities2 = false;
+
 // Creates a compatible VkRenderPass for the traditional-render-pass fallback path.
 // colorFinalLayout: PRESENT_SRC_KHR for swapchain, GENERAL for offscreen.
 VkRenderPass buildRenderPass(VkDevice device,
@@ -423,6 +427,13 @@ VkInstance systems::leal::campello_gpu::getInstance()
     if (enumeratePortability)
         requiredExtensions.push_back("VK_KHR_portability_enumeration");
 #endif
+
+    // Required by VK_KHR_shared_presentable_image (front-buffer rendering,
+    // Surface::setFrontBufferRendering()).
+    if (hasInstanceExtension("VK_KHR_get_surface_capabilities2")) {
+        requiredExtensions.push_back("VK_KHR_get_surface_capabilities2");
+        g_hasSurfaceCapabilities2 = true;
+    }
 
     std::vector<const char *> enabledLayers;
 
@@ -912,6 +923,30 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     }
     if (surface != VK_NULL_HANDLE || swapchainExtSupported)
         deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    // Shared presentable images: Surface::setFrontBufferRendering().
+    bool sharedPresentSupported = false;
+    if (swapchainExtSupported && g_hasSurfaceCapabilities2) {
+        for (const auto &ext : availableExtensions) {
+            if (strcmp(ext.extensionName, VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME) == 0) {
+                sharedPresentSupported = true;
+                break;
+            }
+        }
+    }
+    if (sharedPresentSupported)
+        deviceExtensions.push_back(VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME);
+    // Display times of presented frames: Surface::getPastPresentTimings().
+    bool displayTimingSupported = false;
+    if (swapchainExtSupported) {
+        for (const auto &ext : availableExtensions) {
+            if (strcmp(ext.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0) {
+                displayTimingSupported = true;
+                break;
+            }
+        }
+    }
+    if (displayTimingSupported)
+        deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     // Dynamic rendering is core in Vulkan 1.3; on older devices we need the extension.
     if (!isVulkan13 && hasDynRender && hasDynRenderSupport)
         deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
@@ -1276,12 +1311,19 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         // created with any VkDescriptorPoolSize::type with
         // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER".
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kPersistentPoolSets },
+        // Persistent compute bind groups (storage buffers and images) need
+        // room too. Without it the validation layer warns on allocation:
+        // Adreno allocates anyway, other drivers return
+        // VK_ERROR_OUT_OF_POOL_MEMORY or fail later.
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kPersistentPoolSets },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          kPersistentPoolSets },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPersistentPoolSets },
     };
     VkDescriptorPoolCreateInfo persistentPoolInfo{};
     persistentPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     persistentPoolInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     persistentPoolInfo.maxSets       = kPersistentPoolSets;
-    persistentPoolInfo.poolSizeCount = 3;
+    persistentPoolInfo.poolSizeCount = uint32_t(std::size(persistentPoolSizes));
     persistentPoolInfo.pPoolSizes    = persistentPoolSizes;
     VkDescriptorPool persistentPool = VK_NULL_HANDLE;
     vkCreateDescriptorPool(toReturn, &persistentPoolInfo, nullptr, &persistentPool);
@@ -1346,6 +1388,11 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->queueFamilyForeignEnabled = ahbImportSupported && hasQueueFamilyForeign;
 #endif
     deviceData->hasDynamicRendering      = hasDynRenderSupport;
+    deviceData->sharedPresentEnabled     = sharedPresentSupported;
+    if (displayTimingSupported) {
+        deviceData->pfnGetPastPresentationTiming = (PFN_vkGetPastPresentationTimingGOOGLE)
+            vkGetDeviceProcAddr(toReturn, "vkGetPastPresentationTimingGOOGLE");
+    }
     deviceData->imagelessFramebuffers    = imagelessFramebufferSupported;
     deviceData->swapchainRenderPassClear = swapchainRenderPassClear;
     deviceData->swapchainRenderPassLoad  = swapchainRenderPassLoad;
@@ -2970,7 +3017,9 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
     toReturn->layoutRef          = descriptor.layout;
 
     deviceData->computePipelineCount++;
-    return std::shared_ptr<ComputePipeline>(new ComputePipeline(toReturn));
+    auto computePipeline = std::shared_ptr<ComputePipeline>(new ComputePipeline(toReturn));
+    computePipeline->declaredSize = descriptor.compute.workgroupSize;
+    return computePipeline;
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {

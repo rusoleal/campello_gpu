@@ -257,6 +257,38 @@ void CommandEncoder::copyBufferToTexture(std::shared_ptr<Buffer> source, uint64_
     }
 }
 
+void CommandEncoder::copyBufferToTextureRegion(std::shared_ptr<Buffer> source, uint64_t sourceOffset,
+                                               uint64_t bytesPerRow, std::shared_ptr<Texture> destination,
+                                               uint32_t mipLevel, uint32_t arrayLayer, uint32_t x, uint32_t y,
+                                               uint32_t width, uint32_t height) {
+    if (!source || !destination || width == 0 || height == 0 || bytesPerRow == 0) return;
+    auto* handle = static_cast<CommandEncoderHandle*>(native);
+    auto* srcHandle = static_cast<BufferHandle*>(source->native);
+    auto* dstHandle = static_cast<TextureHandle*>(destination->native);
+
+    WGPUTexelCopyBufferInfo srcInfo{};
+    srcInfo.buffer = srcHandle->buffer;
+    srcInfo.layout.offset = sourceOffset;
+    srcInfo.layout.bytesPerRow = static_cast<uint32_t>(bytesPerRow);
+    srcInfo.layout.rowsPerImage = height;
+
+    WGPUTexelCopyTextureInfo dstInfo{};
+    dstInfo.texture = dstHandle->texture;
+    dstInfo.mipLevel = mipLevel;
+    dstInfo.origin = { x, y, arrayLayer };
+    dstInfo.aspect = WGPUTextureAspect_All;
+
+    WGPUExtent3D extent{};
+    extent.width = width;
+    extent.height = height;
+    extent.depthOrArrayLayers = 1;
+
+    wgpuCommandEncoderCopyBufferToTexture(handle->encoder, &srcInfo, &dstInfo, &extent);
+    if (handle->deviceData) {
+        handle->deviceData->copies++;
+    }
+}
+
 void CommandEncoder::copyTextureToBuffer(std::shared_ptr<Texture> source, uint32_t mipLevel,
                                          uint32_t arrayLayer, std::shared_ptr<Buffer> destination,
                                          uint64_t destinationOffset, uint64_t bytesPerRow) {

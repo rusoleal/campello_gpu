@@ -193,3 +193,13 @@ PixelFormat Surface::getPixelFormat() const noexcept {
     auto* s = static_cast<WebGPUSurfaceData*>(native);
     return s ? wgpuFormatToPixelFormat(s->format) : PixelFormat::invalid;
 }
+
+// Front-buffer rendering is Vulkan-only (see surface.hpp): a no-op here.
+void systems::leal::campello_gpu::Surface::setFrontBufferRendering(bool) {}
+bool systems::leal::campello_gpu::Surface::isFrontBufferRendering() const noexcept { return false; }
+
+// Present timing is Vulkan-only (see surface.hpp).
+bool systems::leal::campello_gpu::Surface::supportsPresentTiming() const noexcept { return false; }
+void systems::leal::campello_gpu::Surface::setNextPresentId(uint32_t) {}
+std::vector<systems::leal::campello_gpu::PresentTiming>
+systems::leal::campello_gpu::Surface::getPastPresentTimings() { return {}; }

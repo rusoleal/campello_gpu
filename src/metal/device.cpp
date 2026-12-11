@@ -973,7 +973,9 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
     auto *deviceData = static_cast<MetalDeviceData *>(native);
     deviceData->computePipelineCount++;
     
-    return std::shared_ptr<ComputePipeline>(new ComputePipeline(pipelineState));
+    auto computePipeline = std::shared_ptr<ComputePipeline>(new ComputePipeline(pipelineState));
+    computePipeline->declaredSize = descriptor.compute.workgroupSize;
+    return computePipeline;
 }
 
 std::shared_ptr<BindGroupLayout> Device::createBindGroupLayout(const BindGroupLayoutDescriptor &descriptor) {

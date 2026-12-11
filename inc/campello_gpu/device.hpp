@@ -517,6 +517,28 @@ namespace systems::leal::campello_gpu
          */
         bool copyAHardwareBufferToTexture(AHardwareBuffer *source, std::shared_ptr<Texture> target,
                                           const float uvTransform[6] = nullptr);
+
+        /**
+         * @brief Android/Vulkan only: wraps an RGBA `AHardwareBuffer` as a
+         * texture that can be rendered into (and sampled), without a copy —
+         * for buffers handed to the compositor, such as an
+         * `ASurfaceControl` layer's.
+         *
+         * The buffer must be `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM`,
+         * allocated with `AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT` (and
+         * `GPU_SAMPLED_IMAGE` for `textureBinding`). The texture holds a
+         * reference to it until destroyed. Its contents start undefined to
+         * Vulkan: clear them in the first render pass. Synchronization with
+         * whoever reads the buffer (the compositor) is the caller's: wait for
+         * the submission's fence before handing the buffer over.
+         *
+         * @param buffer The buffer.
+         * @param usage  `renderTarget`, optionally with `textureBinding`,
+         *               `copySrc`, `copyDst`.
+         * @return The texture (format `rgba8unorm`), or nullptr when
+         *         `supportsAHardwareBufferImport()` is false or on failure (logged).
+         */
+        std::shared_ptr<Texture> createTextureFromAHardwareBuffer(AHardwareBuffer *buffer, TextureUsage usage);
 #endif
 
 #if defined(__EMSCRIPTEN__)

@@ -1563,7 +1563,9 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(
     if (descriptor.layout && descriptor.layout->native)
         h->groupParams = static_cast<PipelineLayoutHandle*>(descriptor.layout->native)->groupParams;
     d->computePipelineCount++;
-    return std::shared_ptr<ComputePipeline>(new ComputePipeline(h));
+    auto computePipeline = std::shared_ptr<ComputePipeline>(new ComputePipeline(h));
+    computePipeline->declaredSize = descriptor.compute.workgroupSize;
+    return computePipeline;
 }
 
 std::shared_ptr<BindGroupLayout> Device::createBindGroupLayout(
