@@ -838,10 +838,20 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
         }
     }
 
-    // Depth attachment pixel format
+    // Depth and stencil attachment pixel formats. A combined format
+    // (depth24plus_stencil8, depth32float_stencil8) is both: Metal checks
+    // each against the render pass's attachment, so a stencil-tested
+    // pipeline with only the depth format set fails validation
+    // ("render pipeline's pixelFormat (MTLPixelFormatInvalid) does not
+    // match the framebuffer's"). A pure stencil8 is stencil only.
     if (descriptor.depthStencil) {
-        pipelineDesc->setDepthAttachmentPixelFormat(
-            toMTLPixelFormat(dev, descriptor.depthStencil->format));
+        const PixelFormat format = descriptor.depthStencil->format;
+        const MTL::PixelFormat mtlFormat = toMTLPixelFormat(dev, format);
+        const bool hasStencil = format == PixelFormat::stencil8 ||
+                                format == PixelFormat::depth24plus_stencil8 ||
+                                format == PixelFormat::depth32float_stencil8;
+        if (format != PixelFormat::stencil8) pipelineDesc->setDepthAttachmentPixelFormat(mtlFormat);
+        if (hasStencil) pipelineDesc->setStencilAttachmentPixelFormat(mtlFormat);
     }
 
     // MSAA sample count -- must match every attachment's sample count in any
