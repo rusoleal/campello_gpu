@@ -4,6 +4,11 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-13
+
+### Fixed
+- **Metal: a pipeline with a combined depth-stencil format now sets its stencil format too.** `createRenderPipeline` set only `depthAttachmentPixelFormat`, so a stencil-tested pipeline (`depth24plus_stencil8`, `depth32float_stencil8`) used in a pass with that attachment failed Metal's API validation ("the render pipeline's pixelFormat (MTLPixelFormatInvalid) does not match the framebuffer's pixelFormat (MTLPixelFormatDepth32Float_Stencil8)"), on every path fill with several contours in campello_widgets. A pure `stencil8` format now sets only the stencil format. Found with `MTL_DEBUG_LAYER=1` under campello_widgets' gallery stress run.
+
 ## [0.42.0] - 2026-12-10
 
 ### Added
