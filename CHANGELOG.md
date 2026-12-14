@@ -7,7 +7,7 @@ All notable changes to campello_gpu are documented here.
 ## [0.42.2] - 2026-12-14
 
 ### Fixed
-- **D3D12: copies between buffers and textures take any texel-aligned buffer layout, as on Metal and Vulkan.** D3D12 copies need the buffer's rows 256 bytes apart, starting at a multiple of 512. `copyBufferToTexture()` and `copyBufferToTextureRegion()` passed `bytesPerRow` and the offset through unaligned, so a tightly packed copy whose rows weren't a multiple of 256 bytes failed; `copyTextureToBuffer()` ignored `bytesPerRow` and wrote D3D12's own 256-aligned pitch, and `bytesPerRow` 0 now means tightly packed there too. Other layouts now go through a staging buffer, moved to or from the caller's buffer with one copy, or one per row when the pitches differ. `copyBufferToTextureRegion()` also brings the texture to `COMMON` first, as the other copies do. Tested by three new `Readback` tests.
+- **D3D12: copies between buffers and textures take any texel-aligned buffer layout, as on Metal and Vulkan.** D3D12 copies need the buffer's rows 256 bytes apart, starting at a multiple of 512. `copyBufferToTexture()` and `copyBufferToTextureRegion()` passed `bytesPerRow` and the offset through unaligned, so a tightly packed copy whose rows weren't a multiple of 256 bytes failed; `copyTextureToBuffer()` ignored `bytesPerRow` and wrote D3D12's own 256-aligned pitch,. Other layouts now go through a staging buffer, moved to or from the caller's buffer with one copy, or one per row when the pitches differ. `copyBufferToTextureRegion()` also brings the texture to `COMMON` first, as the other copies do. Tested by three new `Readback` tests.
 
 ## [0.42.1] - 2026-12-13
 

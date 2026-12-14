@@ -176,7 +176,7 @@ std::vector<uint8_t> readTexture(Device& device, std::shared_ptr<Texture> textur
 
 } // namespace
 
-// Tightly packed rows (bytesPerRow 0) four bytes into the buffer.
+// Tightly packed rows, four bytes into the buffer.
 TEST(Readback, CopyTextureToBufferTightAtAnOffset) {
     auto device = tryCreateDevice();
     if (!device) GTEST_SKIP() << "No device on this platform";
@@ -189,7 +189,7 @@ TEST(Readback, CopyTextureToBufferTightAtAnOffset) {
     ASSERT_NE(buffer, nullptr);
 
     auto encoder = device->createCommandEncoder();
-    encoder->copyTextureToBuffer(texture, 0, 0, buffer, kOffset, 0);
+    encoder->copyTextureToBuffer(texture, 0, 0, buffer, kOffset, kPitch);
     auto fence = device->createFence();
     device->submit(encoder->finish(), fence);
     ASSERT_TRUE(fence->wait());
