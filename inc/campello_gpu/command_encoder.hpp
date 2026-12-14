@@ -129,10 +129,10 @@ namespace systems::leal::campello_gpu
          * (a painting canvas): a whole-texture copy moves every texel.
          * Uncompressed formats only.
          *
-         * Backend rules on the source layout: D3D12 needs `sourceOffset`
-         * aligned to 512 bytes and `bytesPerRow` to 256; WebGPU needs
-         * `bytesPerRow` aligned to 256. Metal and Vulkan need only texel
-         * alignment.
+         * The source layout needs only texel alignment, except on WebGPU,
+         * which needs `bytesPerRow` aligned to 256. (D3D12 copies need rows
+         * 256 bytes apart from an offset of a multiple of 512: other layouts
+         * go through a staging buffer there, a copy per row.)
          *
          * @param source            Source buffer (`BufferUsage::copySrc`).
          * @param sourceOffset      Byte offset of the rectangle's first texel in the buffer.
@@ -173,8 +173,9 @@ namespace systems::leal::campello_gpu
          * @param bytesPerRow   Number of bytes per row in the destination buffer
          *                      (row pitch), at least the row's own size. Rows
          *                      are laid out this far apart on every backend.
-         *                      Use a multiple of 256: WebGPU and Direct3D 12
-         *                      require it.
+         *                      Use a multiple of 256: WebGPU requires it, and
+         *                      Direct3D 12 copies other pitches through a
+         *                      staging buffer, a row at a time.
          */
         void copyTextureToBuffer(
             std::shared_ptr<Texture> source,
