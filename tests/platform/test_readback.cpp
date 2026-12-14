@@ -144,3 +144,124 @@ TEST(Readback, FencedCopyThenDownloadAsync) {
     ASSERT_TRUE(ok);
     expectPaddedRows(bytes);
 }
+
+// Buffer layouts with rows any texel-aligned distance apart, from any
+// texel-aligned offset. D3D12 copies need rows 256 apart from a multiple of
+// 512, so its backend stages such layouts; WebGPU refuses them (its rows must
+// be 256 apart), so these don't run there.
+#if !defined(__EMSCRIPTEN__)
+namespace {
+
+std::shared_ptr<Buffer> makeUploadBuffer(Device& device, const std::vector<uint8_t>& bytes) {
+    auto buffer = device.createBuffer(bytes.size(), BufferUsage::copySrc);
+    if (!buffer) return nullptr;
+    std::vector<uint8_t> copy = bytes;
+    if (!buffer->upload(0, copy.size(), copy.data())) return nullptr;
+    return buffer;
+}
+
+// The texture read back, rows kBytesPerRow apart.
+std::vector<uint8_t> readTexture(Device& device, std::shared_ptr<Texture> texture) {
+    auto buffer = makeReadbackBuffer(device);
+    if (!buffer) return {};
+    auto encoder = device.createCommandEncoder();
+    encoder->copyTextureToBuffer(texture, 0, 0, buffer, 0, kBytesPerRow);
+    auto fence = device.createFence();
+    device.submit(encoder->finish(), fence);
+    if (!fence->wait()) return {};
+    std::vector<uint8_t> bytes(kBytesPerRow * kHeight);
+    if (!buffer->download(0, bytes.size(), bytes.data())) return {};
+    return bytes;
+}
+
+} // namespace
+
+// Tightly packed rows, four bytes into the buffer.
+TEST(Readback, CopyTextureToBufferTightAtAnOffset) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    auto texture = makePatternTexture(*device);
+    ASSERT_NE(texture, nullptr);
+    constexpr uint64_t kOffset = 4, kPitch = kWidth * 4;
+    auto buffer = device->createBuffer(kOffset + kPitch * kHeight,
+        static_cast<BufferUsage>(static_cast<int>(BufferUsage::mapRead) |
+                                 static_cast<int>(BufferUsage::copyDst)));
+    ASSERT_NE(buffer, nullptr);
+
+    auto encoder = device->createCommandEncoder();
+    encoder->copyTextureToBuffer(texture, 0, 0, buffer, kOffset, kPitch);
+    auto fence = device->createFence();
+    device->submit(encoder->finish(), fence);
+    ASSERT_TRUE(fence->wait());
+
+    std::vector<uint8_t> bytes(kOffset + kPitch * kHeight);
+    ASSERT_TRUE(buffer->download(0, bytes.size(), bytes.data()));
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                ASSERT_EQ(bytes[kOffset + y * kPitch + x * 4 + c], texel(x, y, c))
+                    << "x=" << x << " y=" << y << " c=" << c;
+}
+
+// A whole texture from rows 24 bytes apart, starting 4 bytes in.
+TEST(Readback, CopyBufferToTextureUnalignedLayout) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    constexpr uint64_t kOffset = 4, kPitch = kWidth * 4 + 4;
+    std::vector<uint8_t> source(kOffset + kPitch * kHeight, 0xAB);
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x)
+            for (uint32_t c = 0; c < 4; ++c) source[kOffset + y * kPitch + x * 4 + c] = texel(x, y, c);
+    auto buffer = makeUploadBuffer(*device, source);
+    ASSERT_NE(buffer, nullptr);
+    auto texture = device->createTexture(
+        TextureType::tt2d, PixelFormat::rgba8unorm, kWidth, kHeight, 1, 1, 1,
+        static_cast<TextureUsage>(static_cast<int>(TextureUsage::copySrc) |
+                                  static_cast<int>(TextureUsage::copyDst)));
+    ASSERT_NE(texture, nullptr);
+
+    auto encoder = device->createCommandEncoder();
+    encoder->copyBufferToTexture(buffer, kOffset, kPitch, texture, 0, 0);
+    auto fence = device->createFence();
+    device->submit(encoder->finish(), fence);
+    ASSERT_TRUE(fence->wait());
+
+    const auto bytes = readTexture(*device, texture);
+    ASSERT_EQ(bytes.size(), kBytesPerRow * kHeight);
+    expectPaddedRows(bytes);
+}
+
+// A 3 x 2 rectangle at (1, 1) from rows 16 bytes apart, starting 8 bytes in;
+// the texels around it keep theirs.
+TEST(Readback, CopyBufferToTextureRegionUnalignedLayout) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    auto texture = makePatternTexture(*device);
+    ASSERT_NE(texture, nullptr);
+    constexpr uint32_t kX = 1, kY = 1, kW = 3, kH = 2;
+    constexpr uint64_t kOffset = 8, kPitch = kW * 4 + 4;
+    auto inRect = [](uint32_t x, uint32_t y) { return x >= kX && x < kX + kW && y >= kY && y < kY + kH; };
+    auto painted = [](uint32_t x, uint32_t y, uint32_t c) { return static_cast<uint8_t>(0xC0 + y * 16 + x * 4 + c); };
+    std::vector<uint8_t> source(kOffset + kPitch * kH, 0xAB);
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                source[kOffset + y * kPitch + x * 4 + c] = painted(kX + x, kY + y, c);
+    auto buffer = makeUploadBuffer(*device, source);
+    ASSERT_NE(buffer, nullptr);
+
+    auto encoder = device->createCommandEncoder();
+    encoder->copyBufferToTextureRegion(buffer, kOffset, kPitch, texture, 0, 0, kX, kY, kW, kH);
+    auto fence = device->createFence();
+    device->submit(encoder->finish(), fence);
+    ASSERT_TRUE(fence->wait());
+
+    const auto bytes = readTexture(*device, texture);
+    ASSERT_EQ(bytes.size(), kBytesPerRow * kHeight);
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                ASSERT_EQ(bytes[y * kBytesPerRow + x * 4 + c], inRect(x, y) ? painted(x, y, c) : texel(x, y, c))
+                    << "x=" << x << " y=" << y << " c=" << c;
+}
+#endif
