@@ -6,7 +6,10 @@
 #include "bind_group_data.hpp"
 #include "buffer_handle.hpp"
 #include "acceleration_structure_handle.hpp"
+#include "texture_handle.hpp"
 #include <campello_gpu/acceleration_structure.hpp>
+#include <campello_gpu/sampler.hpp>
+#include <campello_gpu/texture.hpp>
 
 using namespace systems::leal::campello_gpu;
 
@@ -92,6 +95,16 @@ void ComputePassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup>
             data->encoder->setAccelerationStructure(asData->accelerationStructure,
                                                     static_cast<NS::UInteger>(entry.binding));
             asData->useIn(data->encoder);
+        } else if (const auto* tex = std::get_if<std::shared_ptr<Texture>>(&entry.resource)) {
+            // Sampled or storage: texture index `binding`, as in render passes.
+            if (!*tex || !(*tex)->native) continue;
+            auto *texHandle = static_cast<MetalTextureHandle *>((*tex)->native);
+            if (!texHandle->texture) continue;
+            data->encoder->setTexture(texHandle->texture, static_cast<NS::UInteger>(entry.binding));
+        } else if (const auto* samp = std::get_if<std::shared_ptr<Sampler>>(&entry.resource)) {
+            if (!*samp || !(*samp)->native) continue;
+            data->encoder->setSamplerState(static_cast<MTL::SamplerState *>((*samp)->native),
+                                           static_cast<NS::UInteger>(entry.binding));
         }
     }
 }

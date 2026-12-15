@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vector>
+#include <campello_gpu/constants/pixel_format.hpp>
 #include <campello_gpu/constants/shader_stage.hpp>
 #include <campello_gpu/constants/texture_type.hpp>
 
@@ -13,7 +14,9 @@ namespace systems::leal::campello_gpu {
         buffer,               ///< A buffer resource (uniform, storage, or read-only storage).
         texture,              ///< A texture resource.
         sampler,              ///< A sampler state.
-        accelerationStructure ///< An acceleration structure (BLAS or TLAS) for ray tracing.
+        accelerationStructure, ///< An acceleration structure (BLAS or TLAS) for ray tracing.
+        storageTexture        ///< A texture shaders write (and may read) texel by texel; its
+                              ///< usage must include `TextureUsage::storageBinding`.
     };
 
     /** @brief The specific buffer binding type. */
@@ -37,6 +40,13 @@ namespace systems::leal::campello_gpu {
         ttSint,              ///< Signed integer texture.
         ttUint,              ///< Unsigned integer texture.
         ttUnfilterableFloat  ///< Floating-point texture that cannot be filtered.
+    };
+
+    /** @brief How shaders access a storage texture. */
+    enum class StorageTextureAccess {
+        writeOnly, ///< Written only (WGSL `write`, MSL `access::write`): every backend and format that allows storage.
+        readOnly,  ///< Read only, without a sampler.
+        readWrite  ///< Read and written: fewer formats (Metal: tier 2 for most).
     };
 
     /**
@@ -63,6 +73,19 @@ namespace systems::leal::campello_gpu {
             EntryObjectTextureType sampleType; ///< Expected sample type.
             TextureType viewDimension;         ///< Expected texture dimensionality.
         } texture;
+        /**
+         * @brief Properties for a storage texture binding (`EntryObjectType::storageTexture`).
+         *
+         * Within a compute pass the texture is in the backend's storage state
+         * (Vulkan `GENERAL`, D3D12 `UNORDERED_ACCESS`); the pass returns it to
+         * its usual state when it ends, so it can be sampled or copied after.
+         * Metal binds it at texture index `binding`, as for sampled textures.
+         */
+        struct {
+            StorageTextureAccess access;   ///< How the shader uses it.
+            PixelFormat format;            ///< The texture's format, as the shader declares it.
+            TextureType viewDimension;     ///< Expected texture dimensionality.
+        } storageTexture;
     };
 
     /**

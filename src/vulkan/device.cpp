@@ -3248,6 +3248,9 @@ std::shared_ptr<BindGroupLayout> Device::createBindGroupLayout(const BindGroupLa
             case EntryObjectType::texture:
                 layoutBindings[a].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 break;
+            case EntryObjectType::storageTexture:
+                layoutBindings[a].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                break;
             case EntryObjectType::buffer:
                 switch (entry.data.buffer.type) {
                     case EntryObjectBufferType::uniform:
@@ -3371,6 +3374,7 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
     std::vector<VkDescriptorBufferInfo> bufferInfos(descriptor.entries.size());
     std::vector<VkDescriptorImageInfo>  imageInfos(descriptor.entries.size());
     std::vector<VkWriteDescriptorSetAccelerationStructureKHR> asInfos(descriptor.entries.size());
+    std::vector<std::weak_ptr<Texture>> storageTextures;
 
     for (int a = 0; a < (int)descriptor.entries.size(); a++) {
         const auto &entry = descriptor.entries[a];
@@ -3395,7 +3399,8 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
              (expectedType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
               expectedType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) ||
             (std::holds_alternative<std::shared_ptr<Texture>>(entry.resource) &&
-             expectedType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
+             (expectedType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+              expectedType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) ||
             (std::holds_alternative<std::shared_ptr<Sampler>>(entry.resource) &&
              expectedType == VK_DESCRIPTOR_TYPE_SAMPLER) ||
             (std::holds_alternative<std::shared_ptr<AccelerationStructure>>(entry.resource) &&
@@ -3425,10 +3430,14 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
         } else if (std::holds_alternative<std::shared_ptr<Texture>>(entry.resource)) {
             const auto &tex  = std::get<std::shared_ptr<Texture>>(entry.resource);
             auto texHandle   = (TextureHandle *)tex->native;
+            // A storage image is used in GENERAL: a compute pass moves it
+            // there and back (ComputePassEncoder::setBindGroup()/end()).
+            const bool storage = expectedType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            if (storage) storageTextures.push_back(tex);
             imageInfos[a].imageView   = texHandle->defaultView;
-            imageInfos[a].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageInfos[a].imageLayout = storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             imageInfos[a].sampler     = VK_NULL_HANDLE;
-            write.descriptorType      = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            write.descriptorType      = expectedType;
             write.pImageInfo          = &imageInfos[a];
             writes.push_back(write);
         } else if (std::holds_alternative<std::shared_ptr<Sampler>>(entry.resource)) {
@@ -3461,6 +3470,7 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
 
     auto toReturn = new BindGroupHandle();
     toReturn->descriptorSet = descriptorSet;
+    toReturn->storageTextures = std::move(storageTextures);
     if (persistent) {
         toReturn->ownerDevice = deviceData->device;
         toReturn->ownerPool   = pool;

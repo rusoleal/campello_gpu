@@ -6,8 +6,35 @@
 #include "compute_pipeline_handle.hpp"
 #include "bind_group_handle.hpp"
 #include "buffer_handle.hpp"
+#include "texture_handle.hpp"
+#include <campello_gpu/constants/texture_usage.hpp>
 
 using namespace systems::leal::campello_gpu;
+
+namespace {
+    // Moves a texture's every subresource from its tracked layout to `to`
+    // (TextureHandle::currentLayout), after the work before.
+    void transition(VkCommandBuffer cmd, TextureHandle* t, VkImageLayout to,
+                    VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
+                    VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
+        VkImageMemoryBarrier b{};
+        b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout                       = t->currentLayout;
+        b.newLayout                       = to;
+        b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.image                           = t->image;
+        b.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel   = 0;
+        b.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+        b.srcAccessMask                   = srcAccess;
+        b.dstAccessMask                   = dstAccess;
+        vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+        t->currentLayout = to;
+    }
+}
 
 ComputePassEncoder::ComputePassEncoder(void *pd) {
     this->native = pd;
@@ -66,6 +93,17 @@ void ComputePassEncoder::setBindGroup(uint32_t index,
     if (!bindGroup->native) return;
     auto bg   = (BindGroupHandle *)bindGroup->native;
     if (bg->descriptorSet == VK_NULL_HANDLE) return;
+    // Storage images are used in GENERAL; end() returns them.
+    for (const auto& weak : bg->storageTextures) {
+        auto tex = weak.lock();
+        if (!tex || !tex->native) continue;
+        auto* t = (TextureHandle *)tex->native;
+        if (t->currentLayout == VK_IMAGE_LAYOUT_GENERAL) continue;
+        transition(data->commandBuffer, t, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        data->storageTextures.push_back(tex);
+    }
 
     const uint32_t *offsets    = dynamicOffsets.empty() ? nullptr
                                   : dynamicOffsets.data() + dynamicOffsetsStart;
@@ -96,4 +134,16 @@ void ComputePassEncoder::end() {
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 1, &barrier, 0, nullptr, 0, nullptr);
+    // Storage images back to the layout the rest of the library expects:
+    // SHADER_READ_ONLY_OPTIMAL if sampled, as after a copy; else GENERAL.
+    for (const auto& tex : data->storageTextures) {
+        auto* t = (TextureHandle *)tex->native;
+        const VkImageLayout rest = ((int)t->usage & (int)TextureUsage::textureBinding)
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (t->currentLayout == rest) continue;
+        transition(data->commandBuffer, t, rest,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    }
+    data->storageTextures.clear();
 }

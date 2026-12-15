@@ -4,6 +4,7 @@
 #include <campello_gpu/compute_pipeline.hpp>
 #include <campello_gpu/bind_group.hpp>
 #include <campello_gpu/buffer.hpp>
+#include <campello_gpu/texture.hpp>
 
 using namespace systems::leal::campello_gpu;
 
@@ -47,9 +48,26 @@ void ComputePassEncoder::end() {
     // without it; WARP read zeros.
     if (!native) return;
     auto* h = static_cast<ComputePassEncoderHandle*>(native);
-    if (h->writtenBuffers.empty()) return;
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
-    barriers.reserve(h->writtenBuffers.size());
+    // Storage textures back to COMMON, as copies leave textures.
+    for (const auto& tex : h->storageTextures) {
+        auto* th = static_cast<TextureHandle*>(tex->native);
+        if (th->currentState == D3D12_RESOURCE_STATE_COMMON) continue;
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource   = th->resource;
+        b.Transition.StateBefore = th->currentState;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers.push_back(b);
+        th->currentState = D3D12_RESOURCE_STATE_COMMON;
+    }
+    h->storageTextures.clear();
+    if (h->writtenBuffers.empty()) {
+        if (!barriers.empty()) h->cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        return;
+    }
+    barriers.reserve(barriers.size() + h->writtenBuffers.size());
     for (ID3D12Resource* resource : h->writtenBuffers) {
         D3D12_RESOURCE_BARRIER b = {};
         b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -81,6 +99,23 @@ void ComputePassEncoder::setBindGroup(uint32_t index,
         }
     }
 
+    // Its storage textures, used in UNORDERED_ACCESS: textures (unlike
+    // buffers) aren't promoted to it from COMMON. end() returns them.
+    for (const auto& weak : bgh->storageTextures) {
+        auto tex = weak.lock();
+        if (!tex || !tex->native) continue;
+        auto* th = static_cast<TextureHandle*>(tex->native);
+        if (th->currentState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) continue;
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource   = th->resource;
+        b.Transition.StateBefore = th->currentState;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        h->cmdList->ResourceBarrier(1, &b);
+        th->currentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        h->storageTextures.push_back(tex);
+    }
     // Bind group `index`'s root parameters (see BindGroupRootParams).
     const auto params = rootParamsFor(h->groupParams, index);
     if (bgh->gpuHandle.ptr != 0 && params[0] >= 0)
