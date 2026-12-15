@@ -1096,6 +1096,9 @@ struct BindGroupHandle {
     // end()), so a later copy or read in the same command list sees a valid
     // state. Not owned.
     std::vector<std::weak_ptr<Buffer>> writableBuffers;
+    // The textures it binds as UAVs (storage textures; not owned): a compute
+    // pass moves them to UNORDERED_ACCESS and back to COMMON when it ends.
+    std::vector<std::weak_ptr<Texture>> storageTextures;
 };
 
 struct PipelineLayoutHandle {
@@ -1227,6 +1230,9 @@ struct ComputePassEncoderHandle {
     // Writable storage buffers bound in this pass (BindGroupHandle::
     // writableBuffers): end() returns them from UNORDERED_ACCESS to COMMON.
     std::vector<ID3D12Resource*> writtenBuffers;
+    // Storage textures moved to UNORDERED_ACCESS by setBindGroup(); end()
+    // returns them to COMMON (TextureHandle::currentState).
+    std::vector<std::shared_ptr<Texture>> storageTextures;
     BindGroupRootParams        groupParams;   // the current pipeline's
 };
 

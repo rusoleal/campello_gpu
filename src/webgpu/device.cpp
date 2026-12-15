@@ -1032,6 +1032,16 @@ std::shared_ptr<BindGroupLayout> Device::createBindGroupLayout(const BindGroupLa
                 wgpuEntry.texture.multisampled = entry.data.texture.multisampled;
                 break;
             }
+            case EntryObjectType::storageTexture: {
+                const auto& st = entry.data.storageTexture;
+                wgpuEntry.storageTexture.access =
+                    st.access == StorageTextureAccess::writeOnly ? WGPUStorageTextureAccess_WriteOnly :
+                    st.access == StorageTextureAccess::readOnly  ? WGPUStorageTextureAccess_ReadOnly :
+                                                                   WGPUStorageTextureAccess_ReadWrite;
+                wgpuEntry.storageTexture.format = toWGPUTextureFormat(st.format);
+                wgpuEntry.storageTexture.viewDimension = toWGPUTextureViewDimension(st.viewDimension);
+                break;
+            }
             case EntryObjectType::accelerationStructure: {
                 // Software ray tracing: the acceleration-structure heap page,
                 // read by the traversal library (src/webgpu/rt/rt_shader.cpp).

@@ -68,6 +68,7 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
         platform/test_render_pass_encoder.cpp
         platform/test_compute_pass_encoder.cpp
         platform/test_compute_dispatch.cpp
+        platform/test_storage_texture.cpp
         platform/test_raytracing.cpp
         platform/test_ray_queries.cpp
         platform/test_external_image.cpp

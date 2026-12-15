@@ -1595,6 +1595,12 @@ std::shared_ptr<BindGroupLayout> Device::createBindGroupLayout(
             case EntryObjectType::texture:
                 range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 break;
+            case EntryObjectType::storageTexture:
+                // RWTexture2D (u register); read-only: Texture2D (t register).
+                range.RangeType = entry.data.storageTexture.access == StorageTextureAccess::readOnly
+                    ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                    : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                break;
             case EntryObjectType::sampler:
                 range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
                 break;
@@ -1764,7 +1770,29 @@ std::shared_ptr<BindGroup> Device::createBindGroup(
                 UINT idx = nextIdx++;
                 h->srvSlotIndices.push_back(idx);
                 D3D12_CPU_DESCRIPTOR_HANDLE dst = d->srvCpuAt(idx);
-                if (th->srvCpuHandle.ptr != 0)
+                // A storage texture the layout made a UAV: a typed UAV of
+                // mip 0, used in UNORDERED_ACCESS by compute passes
+                // (ComputePassEncoder::setBindGroup()/end()).
+                bool uav = false;
+                if (layoutHandle)
+                    for (const auto& range : layoutHandle->ranges)
+                        if (range.BaseShaderRegister == entry.binding &&
+                            range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) uav = true;
+                if (uav) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+                    uavDesc.Format = toDXGIFormat(th->format);
+                    if (th->dimension == TextureType::tt2d && th->depthOrLayers > 1) {
+                        uavDesc.ViewDimension                  = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                        uavDesc.Texture2DArray.ArraySize       = th->depthOrLayers;
+                    } else if (th->dimension == TextureType::tt3d) {
+                        uavDesc.ViewDimension                  = D3D12_UAV_DIMENSION_TEXTURE3D;
+                        uavDesc.Texture3D.WSize                = static_cast<UINT>(-1);
+                    } else {
+                        uavDesc.ViewDimension                  = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    }
+                    dev->CreateUnorderedAccessView(th->resource, nullptr, &uavDesc, dst);
+                    h->storageTextures.push_back(tex);
+                } else if (th->srvCpuHandle.ptr != 0)
                     dev->CopyDescriptorsSimple(1, dst, th->srvCpuHandle,
                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 // Only render targets ever leave a shader-readable state.
