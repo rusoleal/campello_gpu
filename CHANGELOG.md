@@ -4,6 +4,15 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-15
+
+### Added
+- **Storage textures: compute shaders write textures.** A bind group layout entry of type `EntryObjectType::storageTexture` (with `storageTexture.access`, `format` and `viewDimension`; access `writeOnly`, `readOnly` or `readWrite`) binds a `Texture` created with `TextureUsage::storageBinding`. Metal binds it at texture index `binding`, as sampled textures are; Vulkan as a storage image, in `GENERAL`; D3D12 as a typed UAV, in `UNORDERED_ACCESS` (a read-only one as an SRV); WebGPU as a storage texture binding. On Vulkan and D3D12, `ComputePassEncoder::setBindGroup()` moves the texture to its storage layout or state and `end()` returns it (Vulkan: `SHADER_READ_ONLY_OPTIMAL` if it is sampled, else `GENERAL`; D3D12: `COMMON`), so it can be sampled or copied after the pass, as after a copy. A compositor can write its display texture directly instead of a buffer copied into it each frame (Pure Draw: the canvas-sized buffer gone; whole-canvas composites 9–50% faster with the copy they no longer need).
+- Tests: `StorageTexture.ComputeWritesThenCopiesOutTwice` (Vulkan).
+
+### Fixed
+- **Metal: compute passes bind textures and samplers.** `ComputePassEncoder::setBindGroup()` bound only buffers and acceleration structures, so a compute shader's textures read nothing.
+
 ## [0.42.2] - 2026-12-14
 
 ### Fixed
