@@ -138,3 +138,6 @@ bool systems::leal::campello_gpu::Surface::supportsPresentTiming() const noexcep
 void systems::leal::campello_gpu::Surface::setNextPresentId(uint32_t) {}
 std::vector<systems::leal::campello_gpu::PresentTiming>
 systems::leal::campello_gpu::Surface::getPastPresentTimings() { return {}; }
+
+// Frame pacing is DirectX 12-only (see surface.hpp).
+bool systems::leal::campello_gpu::Surface::waitForNextFrame(uint32_t) { return true; }

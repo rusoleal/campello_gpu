@@ -190,110 +190,54 @@ bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
     dev->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
     if (totalBytes == 0) return false;
 
-    // Create an upload buffer large enough for the full footprint
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC rd = {};
-    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width            = (totalBytes + 255) & ~255ULL;
-    rd.Height           = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels        = 1;
-    rd.Format           = DXGI_FORMAT_UNKNOWN;
-    rd.SampleDesc.Count = 1;
-    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (!h->deviceData) return false;
+    return h->deviceData->upload(totalBytes, [&](void* mapped) {
+        // Row by row, respecting D3D12's row pitch alignment
+        // Infer bytes-per-pixel from footprint width vs row pitch
+        UINT srcBytesPerRow = static_cast<UINT>(length / (h->height > 0 ? h->height : 1));
+        for (UINT row = 0; row < h->height; ++row) {
+            std::memcpy(
+                static_cast<uint8_t*>(mapped) + footprint.Footprint.RowPitch * row,
+                static_cast<const uint8_t*>(data) + srcBytesPerRow * row,
+                (std::min)(srcBytesPerRow, footprint.Footprint.RowPitch));
+        }
+    }, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging) {
+        // Transition texture to COPY_DEST from its actual current state — NOT a
+        // hardcoded COMMON. createTexture() creates any renderTarget-usage
+        // texture already in RENDER_TARGET (not COMMON) for all subresources at
+        // once (see Device::createTexture()); declaring "before=COMMON" for such
+        // a texture's first use is a real before-state mismatch the debug layer
+        // flags (same class of bug found and fixed in
+        // CommandEncoder::generateMipmaps() — see its doc comment).
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource   = h->resource;
+        barrier.Transition.StateBefore = h->currentState;
+        barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        list->ResourceBarrier(1, &barrier);
 
-    ID3D12Resource* uploadBuf = nullptr;
-    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf))))
-        return false;
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource        = h->resource;
+        dst.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
 
-    // Map and copy source data row-by-row respecting D3D12 row pitch alignment
-    void* mapped = nullptr;
-    D3D12_RANGE readRange = { 0, 0 };
-    if (FAILED(uploadBuf->Map(0, &readRange, &mapped))) {
-        uploadBuf->Release(); return false;
-    }
-    // Infer bytes-per-pixel from footprint width vs row pitch
-    UINT srcBytesPerRow = static_cast<UINT>(length / (h->height > 0 ? h->height : 1));
-    for (UINT row = 0; row < h->height; ++row) {
-        std::memcpy(
-            static_cast<uint8_t*>(mapped) + footprint.Footprint.RowPitch * row,
-            static_cast<const uint8_t*>(data) + srcBytesPerRow * row,
-            (std::min)(srcBytesPerRow, footprint.Footprint.RowPitch));
-    }
-    uploadBuf->Unmap(0, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource       = staging;
+        src.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = footprint;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
-    // Create a one-shot command allocator + list
-    ID3D12CommandAllocator*    alloc = nullptr;
-    ID3D12GraphicsCommandList* list  = nullptr;
-    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                            IID_PPV_ARGS(&alloc)))) {
-        uploadBuf->Release(); return false;
-    }
-    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                       alloc, nullptr, IID_PPV_ARGS(&list)))) {
-        alloc->Release(); uploadBuf->Release(); return false;
-    }
-
-    // Transition texture to COPY_DEST from its actual current state — NOT a
-    // hardcoded COMMON. createTexture() creates any renderTarget-usage
-    // texture already in RENDER_TARGET (not COMMON) for all subresources at
-    // once (see Device::createTexture()); declaring "before=COMMON" for such
-    // a texture's first use is a real before-state mismatch the debug layer
-    // flags (same class of bug found and fixed in
-    // CommandEncoder::generateMipmaps() — see its doc comment).
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource   = h->resource;
-    barrier.Transition.StateBefore = h->currentState;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    list->ResourceBarrier(1, &barrier);
-
-    D3D12_TEXTURE_COPY_LOCATION dst = {};
-    dst.pResource        = h->resource;
-    dst.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dst.SubresourceIndex = 0;
-
-    D3D12_TEXTURE_COPY_LOCATION src = {};
-    src.pResource       = uploadBuf;
-    src.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint = footprint;
-    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-
-    // Transition COPY_DEST → COMMON, and keep the tracked state in sync —
-    // otherwise a later use of this texture (e.g. generateMipmaps(),
-    // beginRenderPass()) would transition it starting from the stale
-    // pre-upload() state, hitting the same before-state mismatch this
-    // function just avoided.
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
-    list->ResourceBarrier(1, &barrier);
-    h->currentState = D3D12_RESOURCE_STATE_COMMON;
-
-    if (FAILED(list->Close())) {
-        list->Release(); alloc->Release(); uploadBuf->Release(); return false;
-    }
-
-    ID3D12CommandList* lists[] = { list };
-    h->queue->ExecuteCommandLists(1, lists);
-
-    // Synchronously wait for the GPU
-    ID3D12Fence* fence = nullptr;
-    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-    h->queue->Signal(fence, 1);
-    if (fence->GetCompletedValue() < 1) {
-        HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        fence->SetEventOnCompletion(1, event);
-        WaitForSingleObject(event, INFINITE);
-        CloseHandle(event);
-    }
-    fence->Release();
-    list->Release();
-    alloc->Release();
-    uploadBuf->Release();
-    return true;
+        // Transition COPY_DEST → COMMON, and keep the tracked state in sync —
+        // otherwise a later use of this texture (e.g. generateMipmaps(),
+        // beginRenderPass()) would transition it starting from the stale
+        // pre-upload() state, hitting the same before-state mismatch this
+        // function just avoided.
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        list->ResourceBarrier(1, &barrier);
+        h->currentState = D3D12_RESOURCE_STATE_COMMON;
+    });
 }
 
 uint32_t    Texture::getDepthOrarrayLayers() {

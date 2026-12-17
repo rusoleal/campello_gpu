@@ -41,6 +41,18 @@ std::shared_ptr<Device> tryCreateDevice() {
 #endif
 }
 
+// Polls, as a page can't block.
+bool waitForFence(Fence& fence) {
+    for (int i = 0; i < 5000 && !fence.isSignaled(); ++i) {
+#if defined(__EMSCRIPTEN__)
+        emscripten_sleep(1);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+    }
+    return fence.isSignaled();
+}
+
 uint8_t texel(uint32_t x, uint32_t y, uint32_t c) {
     return static_cast<uint8_t>(y * 64 + x * 8 + c + 1);
 }
@@ -265,3 +277,76 @@ TEST(Readback, CopyBufferToTextureRegionUnalignedLayout) {
                     << "x=" << x << " y=" << y << " c=" << c;
 }
 #endif
+
+// createBuffer(size, usage, data) buffers come and go every frame, and the
+// D3D12 backend reuses their memory: each must hold its own contents when the
+// GPU reads it, though the ones before were dropped without waiting for it.
+TEST(Readback, ShortLivedFilledBuffersKeepTheirOwnContents) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "no GPU device";
+
+    constexpr uint32_t kRounds = 64, kWords = 256;
+    auto staging = device->createBuffer(
+        uint64_t(kRounds) * kWords * 4,
+        static_cast<BufferUsage>(static_cast<int>(BufferUsage::copyDst) | static_cast<int>(BufferUsage::mapRead)));
+    ASSERT_NE(staging, nullptr);
+
+    std::shared_ptr<Fence> fence;
+    for (uint32_t round = 0; round < kRounds; ++round) {
+        std::vector<uint32_t> words(kWords);
+        for (uint32_t i = 0; i < kWords; ++i) words[i] = round * 1000 + i;
+        auto buffer = device->createBuffer(
+            kWords * 4,
+            static_cast<BufferUsage>(static_cast<int>(BufferUsage::storage) | static_cast<int>(BufferUsage::copySrc)),
+            words.data());
+        ASSERT_NE(buffer, nullptr);
+        auto encoder = device->createCommandEncoder();
+        ASSERT_NE(encoder, nullptr);
+        encoder->copyBufferToBuffer(buffer, 0, staging, uint64_t(round) * kWords * 4, kWords * 4);
+        fence = device->createFence();
+        device->submit(encoder->finish(), fence);
+    }   // every buffer dropped right after its submit
+    ASSERT_TRUE(waitForFence(*fence));
+
+    std::vector<uint32_t> read(kRounds * kWords);
+    ASSERT_TRUE(staging->download(0, read.size() * 4, read.data()));
+    for (uint32_t round = 0; round < kRounds; ++round)
+        for (uint32_t i = 0; i < kWords; ++i)
+            ASSERT_EQ(read[round * kWords + i], round * 1000 + i) << "buffer " << round << ", word " << i;
+}
+
+// upload() doesn't wait for the GPU: each submission still sees the contents
+// uploaded before it, not the ones uploaded after.
+TEST(Readback, UploadsAreInOrderWithSubmissions) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "no GPU device";
+#if !defined(_WIN32)
+    GTEST_SKIP() << "where buffers are CPU-visible, an upload changes what earlier submissions still read";
+#endif
+    constexpr uint32_t kRounds = 32, kWords = 4096;
+    const auto src = static_cast<BufferUsage>(static_cast<int>(BufferUsage::storage) | static_cast<int>(BufferUsage::copySrc));
+    auto buffer  = device->createBuffer(kWords * 4, src);
+    auto staging = device->createBuffer(
+        uint64_t(kRounds) * kWords * 4,
+        static_cast<BufferUsage>(static_cast<int>(BufferUsage::copyDst) | static_cast<int>(BufferUsage::mapRead)));
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_NE(staging, nullptr);
+
+    std::shared_ptr<Fence> fence;
+    for (uint32_t round = 0; round < kRounds; ++round) {
+        std::vector<uint32_t> words(kWords, round + 1);
+        ASSERT_TRUE(buffer->upload(0, kWords * 4, words.data()));
+        auto encoder = device->createCommandEncoder();
+        encoder->copyBufferToBuffer(buffer, 0, staging, uint64_t(round) * kWords * 4, kWords * 4);
+        fence = device->createFence();
+        device->submit(encoder->finish(), fence);
+    }
+    ASSERT_TRUE(waitForFence(*fence));
+
+    std::vector<uint32_t> read(kRounds * kWords);
+    ASSERT_TRUE(staging->download(0, read.size() * 4, read.data()));
+    for (uint32_t round = 0; round < kRounds; ++round) {
+        ASSERT_EQ(read[round * kWords], round + 1);
+        ASSERT_EQ(read[round * kWords + kWords - 1], round + 1);
+    }
+}

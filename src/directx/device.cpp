@@ -521,6 +521,7 @@ Device::~Device() {
     for (auto& cb : d->genCommandBuffer) cb.reset();
     // The GPU is idle: every resource still waiting for it (deferRelease()).
     d->collectReleases(/*everything=*/true);
+    d->releaseUploads();
 
     if (d->fenceEvent) CloseHandle(d->fenceEvent);
     if (d->fence)      d->fence->Release();
@@ -970,8 +971,10 @@ MetricsWithTiming Device::getMetricsWithTiming() {
 // Resource creation
 // -----------------------------------------------------------------------
 
-std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
-    auto* d   = static_cast<DeviceData*>(native);
+// `filled`: the caller writes all of it right away, so it can be a kept buffer
+// with old contents (DeviceData::takeFreeBuffer()). One without contents is
+// always new, so it starts zeroed.
+static BufferHandle* createBufferHandle(DeviceData* d, uint64_t size, BufferUsage usage, bool filled) {
     auto* dev = d->device;
 
     const int u = static_cast<int>(usage);
@@ -1014,8 +1017,16 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
         isUAV                   ? D3D12_RESOURCE_STATE_COMMON :
                                   D3D12_RESOURCE_STATE_GENERIC_READ;
 
-    ID3D12Resource* resource = nullptr;
-    if (FAILED(dev->CreateCommittedResource(
+    const UINT64 alignedSize = rd.Width;
+    const UINT64 capacity    = filled && !isReadback && !isAccelerationStructure ? DeviceData::bufferCapacity(alignedSize) : 0;
+    DeviceData::FreeBuffer kept;
+    if (capacity) {
+        rd.Width = capacity;
+        kept     = d->takeFreeBuffer(capacity, isUAV);
+    }
+
+    ID3D12Resource* resource = kept.resource;
+    if (!resource && FAILED(dev->CreateCommittedResource(
             &hp, D3D12_HEAP_FLAG_NONE, &rd,
             initialState,
             nullptr, IID_PPV_ARGS(&resource)))) return nullptr;
@@ -1026,11 +1037,13 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
     handle->queue      = d->queue;
     handle->size       = size;
     handle->isReadback = isReadback;
-    handle->allocatedSize = rd.Width;  // Aligned allocation size
+    handle->allocatedSize = alignedSize;  // Aligned allocation size
+    handle->reuseCapacity = capacity;
+    handle->mapped     = kept.mapped;
     handle->deviceData = d;
 
     // Persistently map CPU-accessible heaps (upload / readback); not for default-heap UAV
-    if (!isUAV) {
+    if (!isUAV && !handle->mapped) {
         D3D12_RANGE readRange = { 0, 0 };
         resource->Map(0, &readRange, &handle->mapped);
     }
@@ -1038,7 +1051,7 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
     d->bufferCount++;
     
     // Phase 2: Track buffer memory
-    uint64_t newBufferBytes = d->bufferBytes.fetch_add(rd.Width) + rd.Width;
+    uint64_t newBufferBytes = d->bufferBytes.fetch_add(alignedSize) + alignedSize;
     
     // Update peak if needed
     uint64_t currentPeak = d->peakBufferBytes.load();
@@ -1054,7 +1067,20 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
         // Retry if another thread updated the peak
     }
     
-    return std::shared_ptr<Buffer>(new Buffer(handle));
+    return handle;
+}
+
+std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
+    auto* handle = createBufferHandle(static_cast<DeviceData*>(native), size, usage, /*filled=*/false);
+    return handle ? std::shared_ptr<Buffer>(new Buffer(handle)) : nullptr;
+}
+
+std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage, void* data) {
+    auto* handle = createBufferHandle(static_cast<DeviceData*>(native), size, usage, /*filled=*/data != nullptr);
+    if (!handle) return nullptr;
+    auto buffer = std::shared_ptr<Buffer>(new Buffer(handle));
+    buffer->upload(0, size, data);
+    return buffer;
 }
 
 std::shared_ptr<Texture> Device::createTexture(

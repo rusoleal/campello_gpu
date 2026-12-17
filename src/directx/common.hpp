@@ -132,11 +132,13 @@ struct DeviceData {
 #endif
     }
 
-    // Frame-in-flight ring. Tied explicitly to kFrameCount (rather than an
-    // independent constant) since there's no benefit to pipelining deeper
-    // than the swapchain itself can buffer — see beginFrameRing()'s doc
-    // comment for the full design rationale.
-    static constexpr UINT      kFramesInFlight = kFrameCount;
+    // Submits-in-flight ring (see beginFrameRing()). A slot is a command
+    // encoder, not a displayed frame: an app that submits its own compute
+    // work before the window's frame uses several slots per frame, so with
+    // as few slots as swapchain buffers each encoder waited for the GPU to
+    // finish the previous frame's work. Callers keep frames from queuing up
+    // with Surface::waitForNextFrame().
+    static constexpr UINT      kFramesInFlight = 8;
     // Which ring slot the frame CURRENTLY being recorded belongs to. Atomic
     // because freeSrvSlots()/freeRtvExtraSlots() (called from BindGroup/
     // Texture destructors, which can run on a background thread — see
@@ -790,32 +792,199 @@ struct DeviceData {
     // reaches the next submit's value (which covers commands recorded but
     // not yet submitted), checked on every submit (beginFrameRing()) and
     // in waitForGpu(). Thread-safe: destructors can run on any thread.
-    std::mutex                                   releaseMutex;
-    std::vector<std::pair<UINT64, IUnknown*>>    pendingReleases;
+    //
+    // Small buffers created with their contents (createBuffer(size, usage,
+    // data): the uniforms and lists an app makes for one frame) aren't
+    // released but kept for the next such buffer (takeFreeBuffer()):
+    // creating and destroying a committed resource costs the CPU 0.1-0.5 ms
+    // each on some drivers.
+    struct FreeBuffer {
+        ID3D12Resource* resource = nullptr;
+        void*           mapped   = nullptr;  // upload heap; null = default heap (storage)
+        UINT64          capacity = 0;        // its size, a bufferCapacity(); 0 = not kept
+    };
+    struct PendingRelease {
+        UINT64     fence  = 0;
+        IUnknown*  object = nullptr;
+        FreeBuffer buffer;                   // buffer.capacity != 0: kept instead of released
+    };
+    static constexpr UINT64 kMaxFreeBufferBytes = 32ull << 20;
+    std::mutex                   releaseMutex;
+    std::vector<PendingRelease>  pendingReleases;
+    std::vector<FreeBuffer>      freeBuffers;
+    UINT64                       freeBufferBytes = 0;
 
-    void deferRelease(IUnknown* object) {
+    // The resource size for a buffer that can be kept for reuse: a power of
+    // two from 64 KB (a committed resource's own granularity) to 4 MB, or 0
+    // for larger ones, which get a resource of their own size.
+    static UINT64 bufferCapacity(UINT64 bytes) {
+        UINT64 capacity = 64ull << 10;
+        while (capacity < bytes) capacity *= 2;
+        return capacity <= (4ull << 20) ? capacity : 0;
+    }
+
+    // A kept buffer of this capacity the GPU is done with (its contents are
+    // the previous owner's), or an empty one.
+    FreeBuffer takeFreeBuffer(UINT64 capacity, bool defaultHeap) {
+        std::lock_guard<std::mutex> lock(releaseMutex);
+        for (auto it = freeBuffers.rbegin(); it != freeBuffers.rend(); ++it) {
+            if (it->capacity != capacity || (it->mapped == nullptr) != defaultHeap) continue;
+            const FreeBuffer found = *it;
+            freeBuffers.erase(std::next(it).base());
+            freeBufferBytes -= found.capacity;
+            return found;
+        }
+        return {};
+    }
+
+    void deferRelease(IUnknown* object, FreeBuffer buffer = {}) {
         if (!object) return;
         if (!fence) { object->Release(); return; }
         std::lock_guard<std::mutex> lock(releaseMutex);
-        pendingReleases.push_back({ fenceValue + 1, object });
+        pendingReleases.push_back({ fenceValue + 1, object, buffer });
     }
 
-    // Releases the deferred objects the GPU is done with (all of them when
-    // `everything`, at device destruction once the GPU is idle).
+    // Releases (or keeps, see above) the deferred objects the GPU is done
+    // with; all of them, and the kept buffers, when `everything`: at device
+    // destruction, once the GPU is idle.
     void collectReleases(bool everything = false) {
         std::vector<IUnknown*> ready;
         {
             std::lock_guard<std::mutex> lock(releaseMutex);
-            if (pendingReleases.empty()) return;
             const UINT64 done = everything || !fence ? UINT64_MAX : fence->GetCompletedValue();
             auto keep = pendingReleases.begin();
             for (auto& entry : pendingReleases) {
-                if (entry.first <= done) ready.push_back(entry.second);
-                else *keep++ = entry;
+                if (entry.fence > done) { *keep++ = entry; continue; }
+                if (entry.buffer.capacity != 0 && !everything &&
+                    freeBufferBytes + entry.buffer.capacity <= kMaxFreeBufferBytes) {
+                    freeBuffers.push_back(entry.buffer);
+                    freeBufferBytes += entry.buffer.capacity;
+                }
+                else ready.push_back(entry.object);
             }
             pendingReleases.erase(keep, pendingReleases.end());
+            if (everything) {
+                for (auto& buffer : freeBuffers) ready.push_back(buffer.resource);
+                freeBuffers.clear();
+                freeBufferBytes = 0;
+            }
         }
         for (IUnknown* object : ready) object->Release();
+    }
+
+    // Copies from the CPU into default-heap buffers and textures
+    // (Buffer::upload(), Texture::upload()). The copy runs on the queue, in
+    // order, so whatever is submitted after upload() returns sees the new
+    // contents: there is nothing to wait for. It used to wait, and since the
+    // queue is in order too, that meant waiting for every frame still on the
+    // GPU. Staging buffers, allocators and lists are reused once the GPU is
+    // done with them. Thread-safe: images are uploaded from worker threads.
+    struct UploadSlot {
+        ID3D12Resource*            staging  = nullptr;
+        void*                      mapped   = nullptr;
+        UINT64                     capacity = 0;
+        ID3D12CommandAllocator*    alloc    = nullptr;
+        ID3D12GraphicsCommandList* list     = nullptr;
+        UINT64                     fence    = 0;   // uploadFence's value once the GPU is done with it
+
+        void release() {
+            if (list)    list->Release();
+            if (alloc)   alloc->Release();
+            if (staging) staging->Release();
+        }
+    };
+    static constexpr UINT64 kMaxUploadBytesInFlight = 128ull << 20;
+    static constexpr size_t kMaxIdleUploadSlots     = 32;
+    std::mutex              uploadMutex;
+    ID3D12Fence*            uploadFence      = nullptr;
+    UINT64                  uploadFenceValue = 0;
+    std::vector<UploadSlot> uploadSlots;
+
+    // `fill(mapped)` writes `bytes` of staging memory; `record(list, staging)`
+    // records the copy out of it.
+    template <typename Fill, typename Record>
+    bool upload(UINT64 bytes, Fill&& fill, Record&& record) {
+        if (!device || !queue || bytes == 0) return false;
+        std::lock_guard<std::mutex> lock(uploadMutex);
+        if (!uploadFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadFence)))) {
+            uploadFence = nullptr;
+            return false;
+        }
+
+        // Staging memory on its way to the GPU is bounded: loading many
+        // large images waits for the ones before (oldest first).
+        UINT64 inFlight = 0, done = uploadFence->GetCompletedValue();
+        for (auto& slot : uploadSlots) if (slot.fence > done) inFlight += slot.capacity;
+        while (inFlight > 0 && inFlight + bytes > kMaxUploadBytesInFlight) {
+            UINT64 oldest = UINT64_MAX;
+            for (auto& slot : uploadSlots) if (slot.fence > done) oldest = (std::min)(oldest, slot.fence);
+            if (oldest == UINT64_MAX) break;
+            uploadFence->SetEventOnCompletion(oldest, nullptr);  // null event: returns once it's signaled
+            done     = uploadFence->GetCompletedValue();
+            inFlight = 0;
+            for (auto& slot : uploadSlots) if (slot.fence > done) inFlight += slot.capacity;
+        }
+
+        // The smallest idle slot it fits in; large or surplus idle ones go.
+        const UINT64 wanted = bufferCapacity(bytes) ? bufferCapacity(bytes) : ((bytes + 255) & ~255ull);
+        UploadSlot use;
+        size_t idle = 0;
+        auto keep = uploadSlots.begin();
+        for (auto& slot : uploadSlots) {
+            if (slot.fence > done) { *keep++ = slot; continue; }
+            if (slot.capacity >= wanted && slot.capacity <= wanted * 4 && (!use.staging || slot.capacity < use.capacity)) std::swap(slot, use);
+            if (!slot.staging) continue;
+            if (bufferCapacity(slot.capacity) == 0 || idle >= kMaxIdleUploadSlots) { slot.release(); continue; }
+            ++idle;
+            *keep++ = slot;
+        }
+        uploadSlots.erase(keep, uploadSlots.end());
+
+        if (!use.staging) {
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width            = wanted;
+            rd.Height           = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels        = 1;
+            rd.Format           = DXGI_FORMAT_UNKNOWN;
+            rd.SampleDesc.Count = 1;
+            rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_RANGE noRead  = { 0, 0 };
+            use.capacity = wanted;
+            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                       nullptr, IID_PPV_ARGS(&use.staging))) ||
+                FAILED(use.staging->Map(0, &noRead, &use.mapped)) ||
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&use.alloc))) ||
+                FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, use.alloc, nullptr, IID_PPV_ARGS(&use.list)))) {
+                use.release();
+                return false;
+            }
+        }
+        else if (FAILED(use.alloc->Reset()) || FAILED(use.list->Reset(use.alloc, nullptr))) {
+            use.release();
+            return false;
+        }
+
+        fill(use.mapped);
+        record(use.list, use.staging);
+        if (FAILED(use.list->Close())) { use.release(); return false; }
+        ID3D12CommandList* lists[] = { use.list };
+        queue->ExecuteCommandLists(1, lists);
+        use.fence = ++uploadFenceValue;
+        queue->Signal(uploadFence, use.fence);
+        uploadSlots.push_back(use);
+        return true;
+    }
+
+    // At device destruction, once the GPU is idle.
+    void releaseUploads() {
+        std::lock_guard<std::mutex> lock(uploadMutex);
+        for (auto& slot : uploadSlots) slot.release();
+        uploadSlots.clear();
+        if (uploadFence) { uploadFence->Release(); uploadFence = nullptr; }
     }
 
     // Blocks the CPU until the device-global fence reaches `value` — unlike
@@ -847,9 +1016,7 @@ struct DeviceData {
     // across both "good" (~9-13ms total) and "bad" (~35-85ms total) frames
     // for the *same* recorded work — the entire swing was inside submit().
     //
-    // Fix: give the CPU exactly kFramesInFlight-1 frame(s) of slack, matching
-    // the existing kFrameCount-deep swapchain (no benefit pipelining deeper
-    // than the swapchain itself can buffer). Instead of waiting for
+    // Fix: give the CPU kFramesInFlight-1 submits of slack. Instead of waiting for
     // "everything" after every submit, wait only for the SPECIFIC frame that
     // last occupied the ring slot we're about to reuse — normally already
     // long finished by the time we get back around to it.
@@ -884,10 +1051,20 @@ struct DeviceData {
     UINT beginFrameRing() {
         UINT nextGen = (currentFrameGen.load() + 1) % kFramesInFlight;
         waitForFenceValue(genFenceValue[nextGen]);
-        recycleSrvSlots(nextGen);
-        recycleRtvExtraSlots(nextGen);
-        recycleSamplerSlots(nextGen);
-        recycleDsvSlots(nextGen);
+        // Every generation the GPU is done with gives its slots back, not
+        // just the one reused now, so a longer ring doesn't hold more of the
+        // (2048-entry) sampler heap than the GPU really needs. Except the
+        // current one and the one before it, which an encoder still being
+        // recorded may use (an encoder opened while another one is).
+        const UINT64 done = fence ? fence->GetCompletedValue() : 0;
+        for (UINT gen = 0; gen < kFramesInFlight; ++gen) {
+            const UINT age = (nextGen + kFramesInFlight - gen) % kFramesInFlight;  // 0 = the slot reused now
+            if (age != 0 && (age <= 2 || genFenceValue[gen] > done)) continue;
+            recycleSrvSlots(gen);
+            recycleRtvExtraSlots(gen);
+            recycleSamplerSlots(gen);
+            recycleDsvSlots(gen);
+        }
         collectReleases();
         currentFrameGen.store(nextGen);
         return nextGen;
@@ -906,6 +1083,7 @@ struct BufferHandle {
     void*           mapped    = nullptr;  // persistently mapped upload-heap or readback-heap pointer
     bool            isReadback = false;   // true if created as READBACK heap
     uint64_t        allocatedSize = 0;    // Actual GPU memory allocated (includes alignment)
+    uint64_t        reuseCapacity = 0;    // DeviceData::bufferCapacity() if kept for reuse, else 0
     DeviceData*     deviceData = nullptr; // For metrics tracking on destruction
 };
 

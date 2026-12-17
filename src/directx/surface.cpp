@@ -255,6 +255,32 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
     return true;
 }
 
+bool Surface::waitForNextFrame(uint32_t timeoutMs) {
+    const std::shared_ptr<SurfaceData> s = surfaceRef(native);
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        {
+            // Not locked while sleeping: the rendering thread presents.
+            std::lock_guard<std::mutex> lock(s->mutex);
+            UINT presented = 0;
+            DXGI_FRAME_STATISTICS shown = {};
+            // No statistics (nothing shown yet, a display mode change): go on.
+            if (!s->swapChain || FAILED(s->swapChain->GetLastPresentCount(&presented)) ||
+                FAILED(s->swapChain->GetFrameStatistics(&shown))) return true;
+            // One on its way is the steady state: the compositor shows a frame
+            // two refreshes after it was started. A second one means a late
+            // frame left a queue, which at one frame a refresh never drains.
+            //
+            // A frame-latency waitable object isn't enough: with a maximum
+            // latency of 1 it was measured signaled with three frames queued
+            // in a composited window (Windows 10, Intel).
+            if (static_cast<INT>(presented - shown.PresentCount) < 2) return true;
+        }
+        if (GetTickCount64() - start >= timeoutMs) return false;
+        Sleep(1);
+    }
+}
+
 void Surface::resize(uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) return;
     SurfaceData *s = surfaceRef(native).get();
