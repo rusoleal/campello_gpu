@@ -4,6 +4,19 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-17
+
+Direct3D 12: the CPU no longer waits for the GPU while a frame is prepared. Measured in Pure Draw on an Intel Iris 550 (Windows 10, 60 Hz, a self-drawn brush stroke): preparing a frame went from 25 ms to 1-3 ms, painting from about 32 to 60 frames a second, and the time from the pointer's move to the screen from 97 to 40 ms.
+
+### Added
+- **`Surface::waitForNextFrame(timeoutMs)`**: waits until no more than one presented frame is still on its way to the display. An app that presents at the display's own rate never shortens a queue, so one late frame left every later one, and the input it draws, a refresh or more behind. Call it once a refresh, before reading a frame's input, from any thread; a timeout of 0 polls. D3D12 only; Metal, Vulkan and WebGPU return `true` at once.
+- Tests: `Surface.WaitForNextFrameKeepsFramesFromQueuing` (Windows), `Readback.ShortLivedFilledBuffersKeepTheirOwnContents`, `Readback.UploadsAreInOrderWithSubmissions`.
+
+### Changed
+- **D3D12: `Buffer::upload()` (storage buffers) and `Texture::upload()` don't wait for the copy.** The queue runs in order, so waiting for the copy meant waiting for every frame still on the GPU, and whatever is submitted after `upload()` returns sees the new contents anyway. Staging buffers, command allocators and lists are reused; at most 128 MB of copies are in flight, after which an upload waits for the oldest.
+- **D3D12: `createBuffer(size, usage, data)` reuses memory.** The small buffers (up to 4 MB) made for one frame are kept, at most 32 MB of them, once the GPU is done with them, instead of creating and destroying a committed resource each time (0.1-0.5 ms each on some drivers). `createBuffer(size, usage)` still returns new, zeroed memory.
+- **D3D12: eight command encoders can be in flight** (was two). An app that submits its own compute work before the window's frame uses several per frame, and waited for the previous frame at each. Descriptor slots are recycled as soon as the GPU is done with them, so the sampler heap holds no more than before.
+
 ## [0.43.0] - 2026-12-15
 
 ### Added

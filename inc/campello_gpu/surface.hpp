@@ -119,6 +119,24 @@ namespace systems::leal::campello_gpu
         bool schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffer);
 
         /**
+         * @brief Waits until no more than one presented frame is still on its
+         *        way to the display.
+         *
+         * Presenting at the display's own rate never shortens a queue: after
+         * one late frame, every later one is shown a refresh later than it
+         * could be, and so is the input it draws. Call this before starting a
+         * frame (before reading its input), once a refresh, from any thread.
+         * An event loop can wait on another thread, or poll with a timeout
+         * of 0.
+         *
+         * DirectX 12 only. Elsewhere it returns `true` at once.
+         *
+         * @return `false` if `timeoutMs` passed first (a window that isn't
+         *         shown may not report its frames): start the frame anyway.
+         */
+        bool waitForNextFrame(uint32_t timeoutMs);
+
+        /**
          * @brief Resizes the swapchain images, in physical pixels.
          *
          * Call it when the window's backing size changes. Images acquired after

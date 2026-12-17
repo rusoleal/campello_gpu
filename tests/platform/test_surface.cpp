@@ -1249,6 +1249,29 @@ TEST(Surface, ManyFramesCycleBuffersWithoutStalling) {
     EXPECT_EQ(win.waitForCentrePixel(kRed), kRed);  // frame 119 is odd: red
 }
 
+TEST(Surface, WaitForNextFrameKeepsFramesFromQueuing) {
+    auto device = makeDevice();
+    if (!device) GTEST_SKIP() << "no GPU device";
+    TestWindow win(32, 32);
+    auto surface = device->createSurface(win.hwnd);
+    ASSERT_NE(surface, nullptr);
+    EXPECT_TRUE(surface->waitForNextFrame(0));  // nothing presented yet
+
+    for (int i = 0; i < 2; ++i) ASSERT_TRUE(presentClear(*device, *surface, 1, 0, 0));
+    if (!surface->waitForNextFrame(2000)) GTEST_SKIP() << "frames aren't shown (the display is off)";
+
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 30; ++i) {
+        EXPECT_TRUE(surface->waitForNextFrame(1000)) << "frame " << i;
+        ASSERT_TRUE(presentClear(*device, *surface, 1, 0, 0)) << "frame " << i;
+        pumpMessages();
+    }
+    EXPECT_TRUE(surface->waitForNextFrame(1000));
+    // Paced by the display, not by the timeouts.
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - start).count(), 5000);
+}
+
 TEST(Surface, FollowsWindowResizeAndKeepsPresenting) {
     auto device = makeDevice();
     if (!device) GTEST_SKIP() << "no GPU device";

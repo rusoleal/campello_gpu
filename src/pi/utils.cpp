@@ -6,6 +6,7 @@
 
 using namespace systems::leal::campello_gpu;
 
+#if !defined(_WIN32)  // DirectX 12 reuses buffers here: src/directx/device.cpp
 std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage, void *data) {
     auto toReturn = createBuffer(size, usage);
     if (toReturn != nullptr) {
@@ -14,6 +15,7 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage, v
 
     return toReturn;
 }
+#endif
 
 #if 0 // moved to src/pi/pixel_format.cpp
 uint32_t systems::leal::campello_gpu::getPixelFormatSize(PixelFormat format) {

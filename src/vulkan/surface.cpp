@@ -680,3 +680,6 @@ PixelFormat Surface::getPixelFormat() const noexcept {
     SurfaceData *s = surfaceRef(native).get();
     return nativeToPixelFormat(s->format.format);
 }
+
+// Frame pacing is DirectX 12-only (see surface.hpp).
+bool systems::leal::campello_gpu::Surface::waitForNextFrame(uint32_t) { return true; }
