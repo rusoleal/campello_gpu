@@ -123,6 +123,28 @@ namespace systems::leal::campello_gpu
         /** @brief The graphics API this device runs on. */
         Backend getBackend();
 
+        // ------------------------------------------------------------------
+        // Pipelines kept between runs
+        // ------------------------------------------------------------------
+
+        /**
+         * @brief Keeps compiled compute pipelines in `directory`, so a later
+         * run (or another device) loads them instead of compiling them again.
+         *
+         * Some drivers compile a pipeline when it is made, and take long: an
+         * Intel Iris 550 on Direct3D 12 took about 0.55 s for each, however
+         * small its shader. With a directory set, `createComputePipeline()`
+         * looks for the driver's compiled blob there first, named by a hash
+         * of the shader and the pipeline layout, and saves it after making
+         * one. A blob the driver refuses (another driver or GPU) is replaced.
+         * The directory is created if missing; files are written whole
+         * (a temporary one renamed), so devices in several processes may share it.
+         *
+         * Direct3D 12 only, for now; Metal, Vulkan and WebGPU ignore it.
+         * Empty (the default): nothing is kept.
+         */
+        void setPipelineCacheDirectory(const std::string &directory);
+
         /**
          * @brief The native device.
          *

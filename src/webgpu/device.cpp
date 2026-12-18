@@ -330,6 +330,9 @@ Device::~Device() {
     }
 }
 
+// Only Direct3D 12 keeps pipelines between runs (device.hpp).
+void Device::setPipelineCacheDirectory(const std::string &) {}
+
 std::string Device::getName() {
     auto* deviceData = static_cast<WebGPUDeviceData*>(native);
     std::string name;

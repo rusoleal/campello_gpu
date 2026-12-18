@@ -238,6 +238,9 @@ std::vector<std::shared_ptr<Adapter>> Device::getAdapters() {
     return toReturn;
 }
 
+// Only Direct3D 12 keeps pipelines between runs (device.hpp).
+void Device::setPipelineCacheDirectory(const std::string &) {}
+
 std::string Device::getName() {
     MetalAutoreleasePool pool;
     return static_cast<MetalDeviceData *>(native)->device->name()->utf8String();

@@ -354,6 +354,7 @@
 
 ## Missing implementations — Vulkan/Android
 
+- [ ] `Device::setPipelineCacheDirectory()` (0.45.0) is ignored on Vulkan: a `VkPipelineCache` loaded from and saved to that directory would keep compiled compute and render pipelines between runs, as Direct3D 12 does now.
 - [x] `Device::createBindGroup()` — implemented
 - [x] `Device::getName()` — now queries `VkPhysicalDeviceProperties::deviceName`
 - [x] `Device::getEngineVersion()` — now queries `vkEnumerateInstanceVersion`
@@ -410,6 +411,7 @@
 
 ## Missing implementations — DirectX/Windows
 
+- [ ] `Device::setPipelineCacheDirectory()` (0.45.0) keeps compute pipelines only. Render pipelines too: their name would hash every field of `D3D12_GRAPHICS_PIPELINE_STATE_DESC` that isn't a pointer, the shaders' bytecode and the input layout, with the root signature's.
 - [ ] Compile and run `tests/platform/test_native_handles.cpp` on Windows (the Direct3D 12 `getBackend()` / `getNativeHandle()` / `getNativeQueueHandle()` / `Texture::getNativeHandle()` getters were written on macOS, uncompiled)
 - [ ] Shareable textures for Spout: `TextureUsage::shared` (a texture on a shared heap) and `Texture::exportSharedHandle()` (an NT handle from `ID3D12Device::CreateSharedHandle`). Check first whether the current Spout SDK opens a D3D12 shared texture directly or needs D3D11On12. See campello_widgets `OFFSCREEN_OUTPUTS_PROPOSAL.md` item 2.
 
