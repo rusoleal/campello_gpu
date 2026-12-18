@@ -4,6 +4,14 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-18
+
+Direct3D 12: compiled compute pipelines can be kept between runs. Measured in Pure Draw on an Intel Iris 550 (Windows 10): its watercolour's 22 pipelines took 2.1 s to make in a first run (up to 0.55 s each on a cold driver) and 15 ms in the next one, loaded from 0.4 MB of files.
+
+### Added
+- **`Device::setPipelineCacheDirectory(directory)`**: `createComputePipeline()` looks there for the driver's compiled blob (`ID3D12PipelineState::GetCachedBlob`, given back as `CachedPSO`), named by a hash of the shader's bytecode and the serialized root signature, and saves it after making a pipeline. A blob the driver refuses (another driver or GPU) is made again and replaced. The directory is created if missing; each file is written whole (a temporary one renamed), so processes can share it. D3D12 only, compute pipelines only; Metal, Vulkan and WebGPU ignore it. Empty (the default): nothing is kept.
+- Tests: `PipelineCache.KeptLoadedAndReplaced`, `PipelineCache.NothingKeptWithoutADirectory` (Windows).
+
 ## [0.44.0] - 2026-12-17
 
 Direct3D 12: the CPU no longer waits for the GPU while a frame is prepared. Measured in Pure Draw on an Intel Iris 550 (Windows 10, 60 Hz, a self-drawn brush stroke): preparing a frame went from 25 ms to 1-3 ms, painting from about 32 to 60 frames a second, and the time from the pointer's move to the screen from 97 to 40 ms.

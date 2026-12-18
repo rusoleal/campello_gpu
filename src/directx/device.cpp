@@ -1,5 +1,8 @@
 #define NOMINMAX
 #include <functional>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include "campello_gpu_config.h"
 // common.hpp pulls in d3d12.h/dxgi1_6.h itself (applying its HMONITOR
 // workaround for WINAPI_FAMILY_GAMES builds before dxgi1_6.h is parsed --
@@ -407,9 +410,17 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
 // Root signature helper — creates a minimal universal root signature
 // -----------------------------------------------------------------------
 
+// FNV-1a, 64 bits: names a kept pipeline (setPipelineCacheDirectory).
+static uint64_t fnv64(const void* data, size_t size, uint64_t h = 1469598103934665603ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
 static ID3D12RootSignature* createUniversalRootSignature(ID3D12Device* device,
     const std::vector<BindGroupLayoutHandle*>& layouts,
-    BindGroupRootParams* groupParams = nullptr) {
+    BindGroupRootParams* groupParams = nullptr,
+    uint64_t* rootHash = nullptr) {
 
     // Build descriptor tables from each bind group layout. Sampler
     // descriptors live in a separate heap from CBV/SRV/UAV descriptors, so a
@@ -493,6 +504,7 @@ static ID3D12RootSignature* createUniversalRootSignature(ID3D12Device* device,
         return nullptr;
     }
 
+    if (rootHash) *rootHash = fnv64(blob->GetBufferPointer(), blob->GetBufferSize());
     ID3D12RootSignature* rs = nullptr;
     device->CreateRootSignature(0, blob->GetBufferPointer(),
                                 blob->GetBufferSize(), IID_PPV_ARGS(&rs));
@@ -635,6 +647,12 @@ std::vector<std::shared_ptr<Adapter>> Device::getAdapters() {
     }
     factory->Release();
     return result;
+}
+
+void Device::setPipelineCacheDirectory(const std::string &directory) {
+    auto* d = static_cast<DeviceData*>(native);
+    std::lock_guard<std::mutex> lock(d->pipelineCacheLock);
+    d->pipelineCacheDir = directory;
 }
 
 std::string Device::getName() {
@@ -1565,12 +1583,13 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(
     if (!descriptor.compute.module) return nullptr;
 
     ID3D12RootSignature* rootSig = nullptr;
+    uint64_t rootHash = 0;
     if (descriptor.layout) {
         auto* plh = static_cast<PipelineLayoutHandle*>(descriptor.layout->native);
         rootSig = plh ? plh->rootSignature : nullptr;
-        if (rootSig) rootSig->AddRef();
+        if (rootSig) { rootSig->AddRef(); rootHash = plh->rootHash; }
     }
-    if (!rootSig) rootSig = createUniversalRootSignature(dev, {});
+    if (!rootSig) rootSig = createUniversalRootSignature(dev, {}, nullptr, &rootHash);
     if (!rootSig) return nullptr;
 
     auto* sm = static_cast<ShaderModuleHandle*>(descriptor.compute.module->native);
@@ -1578,9 +1597,52 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(
     psd.pRootSignature = rootSig;
     psd.CS             = { sm->bytecode.data(), sm->bytecode.size() };
 
+    // Kept from an earlier run (setPipelineCacheDirectory): the driver's
+    // compiled blob, named by the shader and the root signature.
+    std::filesystem::path kept;
+    std::vector<char> blob;
+    {
+        std::lock_guard<std::mutex> lock(d->pipelineCacheLock);
+        if (!d->pipelineCacheDir.empty()) {
+            uint64_t key = fnv64(sm->bytecode.data(), sm->bytecode.size());
+            key = fnv64(&rootHash, sizeof(rootHash), key);
+            char name[40];
+            std::snprintf(name, sizeof(name), "cs-%016llx.bin", static_cast<unsigned long long>(key));
+            kept = std::filesystem::path(d->pipelineCacheDir) / name;
+        }
+    }
+    if (!kept.empty()) {
+        std::ifstream in(kept, std::ios::binary);
+        if (in) blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
     ID3D12PipelineState* pso = nullptr;
-    if (FAILED(dev->CreateComputePipelineState(&psd, IID_PPV_ARGS(&pso)))) {
+    bool loaded = false;
+    if (!blob.empty()) {
+        psd.CachedPSO = { blob.data(), blob.size() };
+        loaded = SUCCEEDED(dev->CreateComputePipelineState(&psd, IID_PPV_ARGS(&pso)));
+        psd.CachedPSO = {};   // refused (another driver or GPU): made again below, and kept anew
+    }
+    if (!loaded && FAILED(dev->CreateComputePipelineState(&psd, IID_PPV_ARGS(&pso)))) {
         rootSig->Release(); return nullptr;
+    }
+    if (!kept.empty() && !loaded) {
+        ID3DBlob* cached = nullptr;
+        if (SUCCEEDED(pso->GetCachedBlob(&cached)) && cached) {
+            // Written whole: a temporary file renamed, so a reader never sees half of one.
+            std::error_code ec;
+            std::filesystem::create_directories(kept.parent_path(), ec);
+            std::random_device rd;
+            auto tmp = kept;
+            tmp += "." + std::to_string(rd()) + ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary);
+                out.write(static_cast<const char*>(cached->GetBufferPointer()),
+                          static_cast<std::streamsize>(cached->GetBufferSize()));
+            }
+            std::filesystem::rename(tmp, kept, ec);
+            if (ec) std::filesystem::remove(tmp, ec);
+            cached->Release();
+        }
     }
 
     auto* h          = new ComputePipelineHandle();
@@ -1869,11 +1931,13 @@ std::shared_ptr<PipelineLayout> Device::createPipelineLayout(
     }
 
     BindGroupRootParams groupParams;
-    auto* rs = createUniversalRootSignature(dev, layouts, &groupParams);
+    uint64_t rootHash = 0;
+    auto* rs = createUniversalRootSignature(dev, layouts, &groupParams, &rootHash);
     if (!rs) return nullptr;
 
     auto* h         = new PipelineLayoutHandle();
     h->rootSignature = rs;
+    h->rootHash      = rootHash;
     h->groupParams   = std::move(groupParams);
     d->pipelineLayoutCount++;
     return std::shared_ptr<PipelineLayout>(new PipelineLayout(h));

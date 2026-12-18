@@ -30,6 +30,7 @@ typedef HANDLE HMONITOR;
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <campello_gpu/constants/pixel_format.hpp>
 #include <campello_gpu/constants/texture_type.hpp>
@@ -67,6 +68,9 @@ struct SurfaceData;  // see "Per-Surface state" below
 // -----------------------------------------------------------------------
 struct DeviceData {
     IDXGIAdapter1*          adapter           = nullptr;
+    // Where compiled compute pipelines are kept between runs (setPipelineCacheDirectory); empty: not kept.
+    std::string             pipelineCacheDir;
+    std::mutex              pipelineCacheLock;
     ID3D12Device*           device            = nullptr;
     ID3D12CommandQueue*     queue             = nullptr;
 
@@ -1281,6 +1285,7 @@ struct BindGroupHandle {
 
 struct PipelineLayoutHandle {
     ID3D12RootSignature* rootSignature = nullptr;
+    uint64_t             rootHash      = 0;   // of its serialized root signature: part of a kept pipeline's name
     BindGroupRootParams  groupParams;   // see BindGroupRootParams
 };
 
