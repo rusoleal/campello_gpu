@@ -4,6 +4,16 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.45.1] - 2026-12-19
+
+Vulkan: reading buffers back is faster where the driver has cached memory that isn't coherent. Measured in Pure Draw on a Samsung tablet (Adreno): reading 36 MB of tiles back went from 460 to 145 ms, and filling half an A4 page over a painted layer from about 690 to 370 ms.
+
+### Changed
+- **Vulkan: `mapRead` buffers prefer cached memory.** They took the first host-visible, coherent type, which on mobile GPUs is uncached: fast for the GPU to write, slow for the CPU to read. Now the first host-visible cached type that isn't coherent, else any cached one, else as before. On the Adreno the cached coherent type read as slowly as the uncached one, hence the order.
+
+### Fixed
+- **Vulkan: `Buffer::download()` maps and invalidates a range rounded out to `nonCoherentAtomSize`**, as `upload()` already flushes one. An unaligned range is invalid on memory that isn't coherent (VUID-VkMappedMemoryRange-offset-00687).
+
 ## [0.45.0] - 2026-12-18
 
 Direct3D 12: compiled compute pipelines can be kept between runs. Measured in Pure Draw on an Intel Iris 550 (Windows 10): its watercolour's 22 pipelines took 2.1 s to make in a first run (up to 0.55 s each on a cold driver) and 15 ms in the next one, loaded from 0.4 MB of files.

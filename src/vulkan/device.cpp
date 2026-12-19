@@ -1966,6 +1966,24 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         }
     }
+    if (memoryType == UINT32_MAX && ((int)usage & (int)BufferUsage::mapRead)) {
+        // Read back by the CPU: cached memory, and not coherent if there is
+        // such (download() invalidates what it reads). Uncached memory is
+        // slow to read, and so is cached coherent memory on some drivers: on
+        // a Samsung tablet's Adreno, reading 36 MB back took 460 ms from
+        // either and 145 ms from cached, non-coherent memory (Pure Draw's tiles).
+        const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < memProperties.memoryTypeCount && memoryType == UINT32_MAX; ++i) {
+            const VkMemoryPropertyFlags f = memProperties.memoryTypes[i].propertyFlags;
+            if ((bufferRequirements.memoryTypeBits & (1u << i)) && (f & cached) == cached &&
+                !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                memoryType = i;
+            }
+        }
+        if (memoryType == UINT32_MAX) {
+            memoryType = findMemoryTypeIndex(bufferRequirements.memoryTypeBits, memProperties, cached);
+        }
+    }
     if (memoryType == UINT32_MAX) {
         // Final fallback for mappable buffers or when device-local is unavailable.
         memoryType = findMemoryTypeIndex(bufferRequirements.memoryTypeBits, memProperties,
