@@ -209,8 +209,19 @@ bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
     if (!data) return false;
 
     if (handle->isHostVisible) {
+        // As upload(): the mapped and invalidated range rounded out to
+        // nonCoherentAtomSize, clamped to the allocation. Cached memory
+        // (mapRead buffers' first choice) may not be coherent, and then an
+        // unaligned range is invalid (VUID-VkMappedMemoryRange-offset-00687).
+        VkDeviceSize atom = handle->deviceData ? handle->deviceData->nonCoherentAtomSize : 1;
+        if (atom == 0) atom = 1;
+        VkDeviceSize alignedOffset = (offset / atom) * atom;
+        VkDeviceSize alignedEnd    = ((offset + length + atom - 1) / atom) * atom;
+        if (alignedEnd > handle->allocatedSize) alignedEnd = handle->allocatedSize;
+        VkDeviceSize mapSize = alignedEnd - alignedOffset;
+
         void *p;
-        if (vkMapMemory(handle->device, handle->memory, offset, length, 0, &p) != VK_SUCCESS) {
+        if (vkMapMemory(handle->device, handle->memory, alignedOffset, mapSize, 0, &p) != VK_SUCCESS) {
             return false;
         }
 
@@ -218,11 +229,11 @@ bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
         range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         range.pNext  = nullptr;
         range.memory = handle->memory;
-        range.offset = offset;
-        range.size   = length;
+        range.offset = alignedOffset;
+        range.size   = mapSize;
         vkInvalidateMappedMemoryRanges(handle->device, 1, &range);
 
-        memcpy(data, p, length);
+        memcpy(data, (const uint8_t *)p + (offset - alignedOffset), length);
         vkUnmapMemory(handle->device, handle->memory);
         return true;
     }
