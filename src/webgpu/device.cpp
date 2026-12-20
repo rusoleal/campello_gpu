@@ -286,6 +286,7 @@ Device::Device(void* pd) {
     deviceData->queue = wgpuDeviceGetQueue(deviceData->device);
     deviceData->timestampQueryEnabled =
         wgpuDeviceHasFeature(deviceData->device, WGPUFeatureName_TimestampQuery);
+    if (deviceData->timestampQueryEnabled) deviceData->timestampPool = std::make_shared<TimestampPool>();
     native = deviceData;
     campello_gpu_web_init();
 }
@@ -294,6 +295,9 @@ Device::~Device() {
     if (native != nullptr) {
         auto* deviceData = static_cast<WebGPUDeviceData*>(native);
         deviceData->alive->store(false);
+        // Command buffers still in flight give their sets back later: the
+        // closed pool destroys them then.
+        if (deviceData->timestampPool) deviceData->timestampPool->close();
         releasePushConstantResources(deviceData);
         releaseRayTracingState(deviceData);
         releaseExternalImageState(deviceData);
@@ -1471,6 +1475,71 @@ std::shared_ptr<RayTracingPipeline> Device::createRayTracingPipeline(
     return std::shared_ptr<RayTracingPipeline>(new RayTracingPipeline(handle));
 }
 
+TimestampResources TimestampPool::acquire(WGPUDevice device) {
+    if (!free.empty()) {
+        TimestampResources resources = free.back();
+        free.pop_back();
+        return resources;
+    }
+    TimestampResources resources;
+    if (closed || !device) return resources;
+    constexpr uint32_t kQueries = kMaxTimedPassesPerEncoder * 2;
+    WGPUQuerySetDescriptor querySetDesc{};
+    querySetDesc.type = WGPUQueryType_Timestamp;
+    querySetDesc.count = kQueries;
+    resources.querySet = wgpuDeviceCreateQuerySet(device, &querySetDesc);
+
+    WGPUBufferDescriptor resolveDesc{};
+    resolveDesc.size = kQueries * sizeof(uint64_t);
+    resolveDesc.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
+    resources.resolveBuffer = wgpuDeviceCreateBuffer(device, &resolveDesc);
+
+    WGPUBufferDescriptor readbackDesc{};
+    readbackDesc.size = kQueries * sizeof(uint64_t);
+    readbackDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    resources.readbackBuffer = wgpuDeviceCreateBuffer(device, &readbackDesc);
+
+    if (!resources.querySet || !resources.resolveBuffer || !resources.readbackBuffer) {
+        destroy(resources);
+        return {};
+    }
+    created++;
+    return resources;
+}
+
+void TimestampPool::giveBack(TimestampResources resources, bool reusable) {
+    if (!resources.querySet) return;
+    if (!reusable || closed || free.size() >= kMaxFree) {
+        destroy(resources);
+        return;
+    }
+    free.push_back(resources);
+}
+
+void TimestampPool::close() {
+    closed = true;
+    for (auto& resources : free) destroy(resources);
+    free.clear();
+}
+
+// Destroyed, not only released: a released WebGPU object keeps its GPU memory
+// until JavaScript's garbage collector collects it (see TimestampPool).
+void TimestampPool::destroy(TimestampResources& resources) {
+    if (resources.querySet) {
+        wgpuQuerySetDestroy(resources.querySet);
+        wgpuQuerySetRelease(resources.querySet);
+    }
+    if (resources.resolveBuffer) {
+        wgpuBufferDestroy(resources.resolveBuffer);
+        wgpuBufferRelease(resources.resolveBuffer);
+    }
+    if (resources.readbackBuffer) {
+        wgpuBufferDestroy(resources.readbackBuffer);
+        wgpuBufferRelease(resources.readbackBuffer);
+    }
+    resources = {};
+}
+
 // Maps a submitted command buffer's resolved pass timestamps (the map
 // resolves once the GPU has finished that work), then records the command
 // buffer's total GPU time and feeds getPassPerformanceStats().
@@ -1481,7 +1550,7 @@ static void startGpuTimingReadback(const std::shared_ptr<GpuTimingState>& timing
         GpuTimingState& t = *keep;
         if (res.status == static_cast<int>(WGPUMapAsyncStatus_Success)) {
             const auto* ts = static_cast<const uint64_t*>(
-                wgpuBufferGetConstMappedRange(t.readbackBuffer, 0, t.readbackSize));
+                wgpuBufferGetConstMappedRange(t.resources.readbackBuffer, 0, t.readbackSize));
             if (ts) {
                 uint64_t first = UINT64_MAX, last = 0;
                 uint64_t renderNs = 0, computeNs = 0, rayTracingNs = 0;
@@ -1508,14 +1577,16 @@ static void startGpuTimingReadback(const std::shared_ptr<GpuTimingState>& timing
                     t.deviceData->rayTracingPassSampleCount.fetch_add(rayTracingSamples);
                 }
             }
-            wgpuBufferUnmap(t.readbackBuffer);
+            wgpuBufferUnmap(t.resources.readbackBuffer);
+        } else {
+            t.reusable = false;  // device lost or aborted: don't hand these out again
         }
         t.done = true;
         auto waiters = std::move(t.waiters);
         t.waiters.clear();
         for (auto& waiter : waiters) waiter(t.totalNs);
     });
-    wgpuBufferMapAsync(timing->readbackBuffer, WGPUMapMode_Read, 0,
+    wgpuBufferMapAsync(timing->resources.readbackBuffer, WGPUMapMode_Read, 0,
                        static_cast<size_t>(timing->readbackSize),
                        makeCallbackInfo<WGPUBufferMapCallbackInfo>(result));
 }

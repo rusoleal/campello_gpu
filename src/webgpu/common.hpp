@@ -202,6 +202,8 @@ void uploadPushConstants(WebGPUDeviceData* deviceData, const PushConstantStream&
 
 void releasePushConstantResources(WebGPUDeviceData* deviceData);
 
+struct TimestampPool;  // below, with GpuTimingState
+
 // A render pipeline compiling (createRenderPipelineAsync): shared with the
 // completion callback, which may run after the RenderPipeline is gone.
 struct PendingRenderPipeline {
@@ -223,6 +225,7 @@ struct WebGPUDeviceData {
     uint32_t surfaceWidth = 0;
     uint32_t surfaceHeight = 0;
     bool timestampQueryEnabled = false;
+    std::shared_ptr<TimestampPool> timestampPool;  // set when timestampQueryEnabled
     MipmapGenResources mipmapGen;
     WGPUBindGroupLayout pushConstantLayout = nullptr;
     std::vector<PushConstantChunk> pushConstantChunks;
@@ -453,6 +456,50 @@ struct PassTimestampSlot {
     uint32_t endIndex = 0;
 };
 
+/** Max passes per command encoder that get backend timestamps (2 queries each). */
+constexpr uint32_t kMaxTimedPassesPerEncoder = 64;
+
+/**
+ * The backend's timestamp queries for one command buffer: a query set and the
+ * buffers its results are resolved into and read back from (QueryResolve and
+ * MapRead can't share a buffer). Taken from the device's TimestampPool by a
+ * command encoder's first timed pass, given back once the readback is done.
+ */
+struct TimestampResources {
+    WGPUQuerySet querySet = nullptr;
+    WGPUBuffer resolveBuffer = nullptr;
+    WGPUBuffer readbackBuffer = nullptr;
+};
+
+/**
+ * Reuses TimestampResources across command buffers. Every command buffer with
+ * a timed pass needs them, so an app drawing each frame made a query set and
+ * two buffers a frame. On the web, releasing a WebGPU object only drops its
+ * JavaScript reference: the GPU memory waits for garbage collection, and at a
+ * high frame rate thousands of query sets piled up until the browser's GPU
+ * process failed (the screen went black, then came back). Now a few sets cycle
+ * (one per command buffer in flight), and the rest are destroyed explicitly.
+ * Shared by the device and every command buffer that holds resources from it,
+ * so they can be given back after the Device is gone (they're destroyed then).
+ */
+struct TimestampPool {
+    /** Free sets kept for reuse; more than this are destroyed. */
+    static constexpr size_t kMaxFree = 8;
+
+    std::vector<TimestampResources> free;
+    bool closed = false;  // the device is gone: give-backs are destroyed
+    uint64_t created = 0;  // sets made (tests check they're reused)
+
+    /** A free set, else a new one on `device`; empty members when that failed. */
+    TimestampResources acquire(WGPUDevice device);
+    /** Gives `resources` back; `reusable` false (a failed readback) destroys them. */
+    void giveBack(TimestampResources resources, bool reusable);
+    /** Destroys the free sets and every set given back from now on. */
+    void close();
+
+    static void destroy(TimestampResources& resources);
+};
+
 /**
  * GPU timing of one command buffer. WebGPU has no encoder-level timestamp
  * (writeTimestamp was removed from the spec), so every pass the backend
@@ -461,7 +508,9 @@ struct PassTimestampSlot {
  * the CommandBuffer and the in-flight map callback started by submit().
  */
 struct GpuTimingState {
-    WGPUBuffer readbackBuffer = nullptr;
+    TimestampResources resources;          // readbackBuffer holds the resolved times
+    std::shared_ptr<TimestampPool> pool;   // where `resources` go back
+    bool reusable = true;                  // false after a failed readback
     uint64_t readbackSize = 0;
     std::vector<PassTimestampSlot> passes;
     WebGPUDeviceData* deviceData = nullptr;
@@ -471,20 +520,23 @@ struct GpuTimingState {
     uint64_t totalNs = 0;
     std::vector<std::function<void(uint64_t)>> waiters;
 
+    // The last owner is the CommandBuffer or the map callback, whichever ends
+    // later: by then the GPU is done with the queries (the readback resolved),
+    // or they were never submitted.
     ~GpuTimingState() {
-        if (readbackBuffer) wgpuBufferRelease(readbackBuffer);
+        if (pool) pool->giveBack(resources, reusable);
+        else TimestampPool::destroy(resources);
     }
 };
-
-/** Max passes per command encoder that get backend timestamps (2 queries each). */
-constexpr uint32_t kMaxTimedPassesPerEncoder = 64;
 
 struct CommandEncoderHandle {
     WGPUCommandEncoder encoder = nullptr;
     WebGPUDeviceData* deviceData = nullptr;
-    // Backend-owned timestamp queries, created lazily on the first timed pass
-    // and resolved into GpuTimingState::readbackBuffer in finish().
-    WGPUQuerySet timestampQuerySet = nullptr;
+    // Backend-owned timestamp queries, taken from the device's pool on the
+    // first timed pass and handed to the command buffer's GpuTimingState in
+    // finish() (or given back unused if the encoder is dropped).
+    TimestampResources timestamps;
+    std::shared_ptr<TimestampPool> timestampPool;
     uint32_t nextTimestampIndex = 0;
     std::vector<PassTimestampSlot> timedPasses;
     std::shared_ptr<PushConstantStream> pushConstants = std::make_shared<PushConstantStream>();
