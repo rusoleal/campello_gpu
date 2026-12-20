@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 
-project(campello_gpu VERSION 0.45.2)
+project(campello_gpu VERSION 0.46.0)
 
 set(CMAKE_CXX_STANDARD 20)
 
@@ -130,6 +130,16 @@ endif()
 # xgameplatform.lib/xgameruntime.lib to prove this.
 # ---------------------------------------------------------------------------
 option(CAMPELLO_GDK_GAMING_DESKTOP "Compile the Windows backend under WINAPI_FAMILY_GAMES (see TODO.md Phase 4.5 in campello_editor)" OFF)
+
+# Shared (a library file next to the app) or static (linked into the app).
+# Shared by default; the web build is always static. An app can link every campello library statically into its one
+# binary: then set this OFF for each of them, or each would carry its own copy.
+option(CAMPELLO_GPU_SHARED "Build campello_gpu as a shared library (OFF: static)" ON)
+if(CAMPELLO_GPU_SHARED)
+    set(CAMPELLO_GPU_LIBRARY_TYPE SHARED)
+else()
+    set(CAMPELLO_GPU_LIBRARY_TYPE STATIC)
+endif()
 
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Android")
     include(android.cmake)

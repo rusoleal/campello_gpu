@@ -1,5 +1,5 @@
 
-add_library(${PROJECT_NAME} SHARED
+add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/directx/adapter.cpp
     src/directx/bind_group.cpp
     src/directx/bind_group_layout.cpp

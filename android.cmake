@@ -4,7 +4,7 @@ message(STATUS "Vulkan FOUND = ${Vulkan_FOUND}")
 message(STATUS "Vulkan Include = ${Vulkan_INCLUDE_DIR}")
 message(STATUS "Vulkan Lib = ${Vulkan_LIBRARY}")
 
-add_library(${PROJECT_NAME} SHARED
+add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/pi/pixel_format.cpp
     src/pi/utils.cpp
     src/pi/temporal_upscaler_unsupported.cpp

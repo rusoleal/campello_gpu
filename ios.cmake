@@ -11,7 +11,7 @@
 # picks Objective-C++ from the extension; consumers that enable OBJCXX get it as OBJCXX.
 set_source_files_properties(src/metal/temporal_upscaler.mm src/metal/external_image.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
-add_library(${PROJECT_NAME} SHARED
+add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/pi/pixel_format.cpp
     src/pi/utils.cpp
     src/pi/validation_diagnostics.cpp
