@@ -38,12 +38,11 @@ static bool allocatePassTimestamps(CommandEncoderHandle* handle, bool isCompute,
     if (!deviceData || !deviceData->timestampQueryEnabled) return false;
     if (handle->timedPasses.size() >= kMaxTimedPassesPerEncoder) return false;
 
-    if (!handle->timestampQuerySet) {
-        WGPUQuerySetDescriptor qsDesc{};
-        qsDesc.type = WGPUQueryType_Timestamp;
-        qsDesc.count = kMaxTimedPassesPerEncoder * 2;
-        handle->timestampQuerySet = wgpuDeviceCreateQuerySet(deviceData->device, &qsDesc);
-        if (!handle->timestampQuerySet) return false;
+    if (!handle->timestamps.querySet) {
+        if (!deviceData->timestampPool) return false;
+        handle->timestamps = deviceData->timestampPool->acquire(deviceData->device);
+        if (!handle->timestamps.querySet) return false;
+        handle->timestampPool = deviceData->timestampPool;
     }
 
     PassTimestampSlot slot;
@@ -54,7 +53,7 @@ static bool allocatePassTimestamps(CommandEncoderHandle* handle, bool isCompute,
     handle->nextTimestampIndex += 2;
     handle->timedPasses.push_back(slot);
 
-    tw.querySet = handle->timestampQuerySet;
+    tw.querySet = handle->timestamps.querySet;
     tw.beginningOfPassWriteIndex = slot.beginIndex;
     tw.endOfPassWriteIndex = slot.endIndex;
     return true;
@@ -80,8 +79,11 @@ CommandEncoder::~CommandEncoder() {
     if (handle->encoder) {
         wgpuCommandEncoderRelease(handle->encoder);
     }
-    if (handle->timestampQuerySet) {
-        wgpuQuerySetRelease(handle->timestampQuerySet);
+    // Finished without its sets (finish() hands them on), or dropped before
+    // finish(): never submitted, so the GPU never used them.
+    if (handle->timestamps.querySet) {
+        if (handle->timestampPool) handle->timestampPool->giveBack(handle->timestamps, true);
+        else TimestampPool::destroy(handle->timestamps);
     }
     delete handle;
 }
@@ -613,38 +615,25 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
 std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     auto* handle = static_cast<CommandEncoderHandle*>(native);
 
-    // Resolve the backend's pass timestamps into a mappable readback buffer
+    // Resolve the backend's pass timestamps into the readback buffer
     // (QueryResolve and MapRead can't share a buffer, hence the extra copy).
+    // The command buffer's GpuTimingState takes the sets: they go back to the
+    // pool once the readback is done (or the command buffer is dropped).
     std::shared_ptr<GpuTimingState> timing;
-    if (handle->timestampQuerySet && handle->nextTimestampIndex > 0 && handle->deviceData) {
-        uint64_t size = static_cast<uint64_t>(handle->nextTimestampIndex) * sizeof(uint64_t);
-        WGPUDevice device = handle->deviceData->device;
-
-        WGPUBufferDescriptor resolveDesc{};
-        resolveDesc.size = size;
-        resolveDesc.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
-        WGPUBuffer resolveBuffer = wgpuDeviceCreateBuffer(device, &resolveDesc);
-
-        WGPUBufferDescriptor readbackDesc{};
-        readbackDesc.size = size;
-        readbackDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
-        WGPUBuffer readbackBuffer = wgpuDeviceCreateBuffer(device, &readbackDesc);
-
-        if (resolveBuffer && readbackBuffer) {
-            wgpuCommandEncoderResolveQuerySet(handle->encoder, handle->timestampQuerySet, 0,
-                                              handle->nextTimestampIndex, resolveBuffer, 0);
-            wgpuCommandEncoderCopyBufferToBuffer(handle->encoder, resolveBuffer, 0,
-                                                 readbackBuffer, 0, size);
-            timing = std::make_shared<GpuTimingState>();
-            timing->readbackBuffer = readbackBuffer;
-            timing->readbackSize = size;
-            timing->passes = handle->timedPasses;
-            timing->deviceData = handle->deviceData;
-            timing->deviceAlive = handle->deviceData->alive;
-        } else if (readbackBuffer) {
-            wgpuBufferRelease(readbackBuffer);
-        }
-        if (resolveBuffer) wgpuBufferRelease(resolveBuffer);  // the command buffer keeps it alive
+    if (handle->timestamps.querySet && handle->nextTimestampIndex > 0 && handle->deviceData) {
+        const uint64_t size = static_cast<uint64_t>(handle->nextTimestampIndex) * sizeof(uint64_t);
+        wgpuCommandEncoderResolveQuerySet(handle->encoder, handle->timestamps.querySet, 0,
+                                          handle->nextTimestampIndex, handle->timestamps.resolveBuffer, 0);
+        wgpuCommandEncoderCopyBufferToBuffer(handle->encoder, handle->timestamps.resolveBuffer, 0,
+                                             handle->timestamps.readbackBuffer, 0, size);
+        timing = std::make_shared<GpuTimingState>();
+        timing->resources = handle->timestamps;
+        timing->pool = std::move(handle->timestampPool);
+        timing->readbackSize = size;
+        timing->passes = handle->timedPasses;
+        timing->deviceData = handle->deviceData;
+        timing->deviceAlive = handle->deviceData->alive;
+        handle->timestamps = {};
     }
 
     WGPUCommandBufferDescriptor desc{};
@@ -659,11 +648,6 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     if (handle->pushConstants && !handle->pushConstants->chunks.empty()) {
         cbHandle->pushConstants = std::move(handle->pushConstants);
     }
-    if (handle->timestampQuerySet) {
-        wgpuQuerySetRelease(handle->timestampQuerySet);
-        handle->timestampQuerySet = nullptr;
-    }
-
     // Release the encoder since it's now finished
     wgpuCommandEncoderRelease(handle->encoder);
     handle->encoder = nullptr;

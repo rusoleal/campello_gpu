@@ -152,6 +152,51 @@ static void testCompute(std::shared_ptr<Device> device) {
            (unsigned long long)cmd->getGPUExecutionTime());
 }
 
+// Counts the page's createQuerySet() and GPUQuerySet.destroy() calls.
+EM_JS(void, countQuerySets, (), {
+    const counts = { created: 0, destroyed: 0 };
+    globalThis.campelloQueryCounts = counts;
+    const create = GPUDevice.prototype.createQuerySet;
+    GPUDevice.prototype.createQuerySet = function(d) { counts.created++; return create.call(this, d); };
+    const destroy = GPUQuerySet.prototype.destroy;
+    GPUQuerySet.prototype.destroy = function() { counts.destroyed++; return destroy.call(this); };
+});
+EM_JS(int, querySetsCreated, (), { return globalThis.campelloQueryCounts.created; });
+EM_JS(int, querySetsDestroyed, (), { return globalThis.campelloQueryCounts.destroyed; });
+
+// The backend times every pass with its own timestamp queries. An app drawing
+// each frame made a query set and two buffers a frame, only released: on the
+// web their GPU memory waited for garbage collection, and at a high frame
+// rate the browser's GPU process failed. They're pooled now: many timed
+// command buffers make only a few query sets, and none piles up undestroyed.
+static void testTimestampQueriesReused(std::shared_ptr<Device> device) {
+    countQuerySets();  // the page's own calls, from here on
+
+    const int kCommandBuffers = 40;
+    uint64_t timedNs = 0;
+    for (int i = 0; i < kCommandBuffers; i++) {
+        auto encoder = device->createCommandEncoder();
+        auto pass = encoder->beginComputePass();  // a timed pass, with no work
+        pass->end();
+        auto cmd = encoder->finish();
+        device->submit(cmd);
+        // Two in flight, as an app drawing frames has.
+        if (i % 2 == 1) timedNs += cmd->getGPUExecutionTime();
+    }
+    device->waitForIdle();
+
+    const int created = querySetsCreated();
+    const int destroyed = querySetsDestroyed();
+    printf("INFO timestamp query sets for %d timed command buffers: %d created, %d destroyed\n",
+           kCommandBuffers, created, destroyed);
+    if (created == 0) {
+        printf("INFO no \"timestamp-query\" feature: query reuse not checked\n");
+        return;
+    }
+    check(created <= 4, "timestamp queries: query sets are reused across command buffers");
+    (void)timedNs;
+}
+
 static void testTextures(std::shared_ptr<Device> device) {
     const uint32_t w = 64, h = 64;
     std::vector<uint8_t> pixels(w * h * 4), back(w * h * 4, 0);
@@ -599,6 +644,7 @@ int main() {
 
     resetValidationErrorCount();
     testCompute(device);
+    testTimestampQueriesReused(device);
     testTextures(device);
     testCompressedUploads(device);
     testDepthPass(device);

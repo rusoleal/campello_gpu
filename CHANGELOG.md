@@ -4,6 +4,13 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.45.2] - 2026-12-20
+
+WebGPU: an app drawing every frame no longer makes the browser's GPU process fail. In the Campello glTF Viewer, a model playing an animation turned the whole browser window black after a few seconds, then it came back.
+
+### Fixed
+- **WebGPU: the backend's timestamp queries are reused, and destroyed when dropped.** Every command buffer with a timed pass (all of them, with the "timestamp-query" feature) made a query set of 128 timestamps and two buffers, and only released them. On the web, releasing a WebGPU object drops its JavaScript reference and nothing else: the GPU memory waits for the garbage collector. At 144 frames a second that was about 290 query sets a second, never destroyed, which can make the browser's GPU process fail. They now come from a pool per device: a command buffer gives them back once its times are read (or when it's dropped unsubmitted), a few are kept and the rest are destroyed with `destroy()`, as are those of a failed readback and those given back after the `Device` is gone. Test: `timestamp queries: query sets are reused across command buffers` (webgpu_browser_test): 40 timed command buffers made 40 query sets, now 1.
+
 ## [0.45.1] - 2026-12-19
 
 Vulkan: reading buffers back is faster where the driver has cached memory that isn't coherent. Measured in Pure Draw on a Samsung tablet (Adreno): reading 36 MB of tiles back went from 460 to 145 ms, and filling half an A4 page over a painted layer from about 690 to 370 ms.
