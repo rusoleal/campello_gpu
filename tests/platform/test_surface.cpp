@@ -214,6 +214,15 @@ TEST(Surface, TaggedPresentsReportTheirTimesOnce) {
     for (auto &t : got) {
         ids.push_back(t.presentId);
         if (t.actualPresentTimeNs != 0) EXPECT_LE(t.actualPresentTimeNs, steadyNow());
+        // Timed presents (even ids) say when the GPU finished them; the
+        // others don't measure it.
+        if (t.presentId % 2 == 0) {
+            EXPECT_GT(t.gpuDoneNs, 0u) << t.presentId;
+            EXPECT_LE(t.gpuDoneNs, steadyNow()) << t.presentId;
+            if (t.actualPresentTimeNs != 0) EXPECT_LE(t.gpuDoneNs, t.actualPresentTimeNs) << t.presentId;
+        } else {
+            EXPECT_EQ(t.gpuDoneNs, 0u) << t.presentId;
+        }
     }
     std::sort(ids.begin(), ids.end());
     EXPECT_EQ(ids, (std::vector<uint32_t>{1, 2, 4, 5, 6}));

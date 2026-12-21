@@ -1,5 +1,6 @@
 #include "Metal.hpp"
 #include "common.hpp"
+#include <atomic>
 #include <campello_gpu/surface.hpp>
 #include <campello_gpu/device.hpp>
 #include <campello_gpu/texture_view.hpp>
@@ -127,17 +128,53 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
     // Device::submit()'s scheduleNextPresent path gives. The command buffer
     // retains the drawable, so we drop our reference now.
     auto *cmdBuf = static_cast<MTL::CommandBuffer *>(commandBuffer->native);
-    if (const uint32_t id = std::exchange(data->nextPresentId, 0u)) {
+    const uint64_t at = std::exchange(data->nextPresentTimeNs, uint64_t(0));
+    if (const uint32_t id = std::exchange(data->nextPresentId, 0u); id != 0 && at == 0) {
         // Added before the present, as Core Animation requires.
         std::shared_ptr<MetalSurfaceData::Timings> timings = data->timings;
         data->drawable->addPresentedHandler([timings, id](MTL::Drawable *presented) {
             const double t = presented->presentedTime();
             std::lock_guard<std::mutex> lock(timings->mutex);
             // 0: never shown (a later frame replaced it).
-            timings->done.push_back({id, t > 0.0 ? steadyNsFromMediaTime(t) : 0});
+            timings->done.push_back({id, t > 0.0 ? steadyNsFromMediaTime(t) : 0, 0});
+        });
+    } else if (id != 0) {
+        // A timed present also says when the GPU finished it (for pacing:
+        // how much slack the frame had). One entry, pushed by whichever of
+        // its two handlers runs last: a dropped frame's presented handler
+        // can run before the GPU is done.
+        struct Pending {
+            PresentTiming    timing;
+            std::atomic<int> left{2};
+            std::mutex       mutex;
+        };
+        auto pending              = std::make_shared<Pending>();
+        pending->timing.presentId = id;
+        std::shared_ptr<MetalSurfaceData::Timings> timings = data->timings;
+        const auto finish = [timings](const std::shared_ptr<Pending> &p) {
+            if (p->left.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+            std::lock_guard<std::mutex> lock(timings->mutex);
+            std::lock_guard<std::mutex> own(p->mutex);
+            timings->done.push_back(p->timing);
+        };
+        cmdBuf->addCompletedHandler([pending, finish](MTL::CommandBuffer *buf) {
+            const double end = buf->GPUEndTime();
+            {
+                std::lock_guard<std::mutex> own(pending->mutex);
+                pending->timing.gpuDoneNs = end > 0.0 ? steadyNsFromMediaTime(end) : 0;
+            }
+            finish(pending);
+        });
+        data->drawable->addPresentedHandler([pending, finish](MTL::Drawable *presented) {
+            const double t = presented->presentedTime();
+            {
+                std::lock_guard<std::mutex> own(pending->mutex);
+                pending->timing.actualPresentTimeNs = t > 0.0 ? steadyNsFromMediaTime(t) : 0;  // 0: never shown
+            }
+            finish(pending);
         });
     }
-    if (const uint64_t at = std::exchange(data->nextPresentTimeNs, uint64_t(0)))
+    if (at != 0)
         cmdBuf->presentDrawableAtTime(data->drawable, mediaTimeFromSteadyNs(at));
     else
         cmdBuf->presentDrawable(data->drawable);
