@@ -4,6 +4,14 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-21
+
+When the GPU finished a timed present, for campello_widgets' frame pacing to learn how early frames are ready (camera sync).
+
+### Added
+- **`PresentTiming::gpuDoneNs`**: for presents given a time with `setNextPresentTime()`, when the GPU finished the command buffer given to `schedulePresent()` (Metal's `GPUEndTime`), in steady_clock nanoseconds; 0 for other presents and other backends. A timed present's entry now waits for both its completed and presented handlers, whichever runs last (a dropped frame's presented handler can run first). Untimed presents work as before, at no extra cost.
+- Test: `Surface.TaggedPresentsReportTheirTimesOnce` checks it.
+
 ## [0.47.0] - 2026-12-21
 
 Presents at a chosen time, and when they reached the display, on Metal: for camera sync in campello_fui (campello_widgets' `CAMERA_SYNC_PROPOSAL.md`, item 3).

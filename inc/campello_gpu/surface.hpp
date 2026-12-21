@@ -76,6 +76,11 @@ namespace systems::leal::campello_gpu
         /// (Android: CLOCK_MONOTONIC). 0 on Metal for a frame that was never
         /// shown (a later one replaced it before its refresh).
         uint64_t actualPresentTimeNs = 0;
+        /// When the GPU finished the frame's last command buffer (the one
+        /// given to schedulePresent()), same clock: how early it was ready
+        /// for its present time. Only for presents given a time with
+        /// setNextPresentTime() (Metal); 0 otherwise, or if unknown.
+        uint64_t gpuDoneNs           = 0;
     };
 
     class Surface
