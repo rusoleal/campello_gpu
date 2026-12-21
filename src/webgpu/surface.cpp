@@ -201,6 +201,8 @@ bool systems::leal::campello_gpu::Surface::isFrontBufferRendering() const noexce
 // Present timing is Vulkan-only (see surface.hpp).
 bool systems::leal::campello_gpu::Surface::supportsPresentTiming() const noexcept { return false; }
 void systems::leal::campello_gpu::Surface::setNextPresentId(uint32_t) {}
+// Presents at a time: Metal only for now (see surface.hpp).
+void systems::leal::campello_gpu::Surface::setNextPresentTime(uint64_t) {}
 std::vector<systems::leal::campello_gpu::PresentTiming>
 systems::leal::campello_gpu::Surface::getPastPresentTimings() { return {}; }
 

@@ -72,7 +72,10 @@ namespace systems::leal::campello_gpu
     struct PresentTiming
     {
         uint32_t presentId           = 0;  ///< The id given with Surface::setNextPresentId()
-        uint64_t actualPresentTimeNs = 0;  ///< Android: CLOCK_MONOTONIC (std::chrono::steady_clock) nanoseconds
+        /// When it reached the display, std::chrono::steady_clock nanoseconds
+        /// (Android: CLOCK_MONOTONIC). 0 on Metal for a frame that was never
+        /// shown (a later one replaced it before its refresh).
+        uint64_t actualPresentTimeNs = 0;
     };
 
     class Surface
@@ -180,8 +183,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Whether this surface reports when frames reach the display
-         *        (`getPastPresentTimings()`). Vulkan with
-         *        `VK_GOOGLE_display_timing` (Android) only.
+         *        (`getPastPresentTimings()`): Metal, and Vulkan with
+         *        `VK_GOOGLE_display_timing` (Android).
          */
         bool supportsPresentTiming() const noexcept;
 
@@ -190,6 +193,17 @@ namespace systems::leal::campello_gpu
          *        find its display time later in `getPastPresentTimings()`.
          */
         void setNextPresentId(uint32_t id);
+
+        /**
+         * @brief Presents the next `schedulePresent()` no earlier than
+         *        `steadyNs` (std::chrono::steady_clock nanoseconds): the
+         *        frame shows on the first display refresh at or after it.
+         *        0, the default, presents as soon as the GPU is done. For
+         *        the next present only.
+         *
+         * Metal only (`presentDrawable:atTime:`); ignored elsewhere for now.
+         */
+        void setNextPresentTime(uint64_t steadyNs);
 
         /**
          * @brief Display times of tagged presents that have reached the

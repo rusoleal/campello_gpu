@@ -4,9 +4,12 @@
 #include "Metal.hpp"
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <vector>
 #include <string>
 #include <campello_gpu/metrics.hpp>
+#include <campello_gpu/surface.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
 
 // Forward declarations for Metal classes
@@ -211,6 +214,18 @@ inline MTL::PixelFormat toMTLPixelFormat(MTL::Device *device, PixelFormat format
 struct MetalSurfaceData {
     CA::MetalLayer    *layer    = nullptr;  // retained
     CA::MetalDrawable *drawable = nullptr;  // retained; acquired but not yet presented
+    // Surface::setNextPresentId() / setNextPresentTime(): for the next
+    // schedulePresent() only.
+    uint32_t nextPresentId     = 0;
+    uint64_t nextPresentTimeNs = 0;
+    // Display times of tagged presents, filled by the drawables' presented
+    // handlers (any thread), drained by getPastPresentTimings(). Shared with
+    // the handlers, which can run after the surface is gone.
+    struct Timings {
+        std::mutex                 mutex;
+        std::vector<PresentTiming> done;
+    };
+    std::shared_ptr<Timings> timings = std::make_shared<Timings>();
     // The contract is one thread per surface. The mutex also makes it safe to
     // destroy a surface on the UI thread while its raster thread acquires
     // (window close), and costs nothing next to nextDrawable().

@@ -4,6 +4,18 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-21
+
+Presents at a chosen time, and when they reached the display, on Metal: for camera sync in campello_fui (campello_widgets' `CAMERA_SYNC_PROPOSAL.md`, item 3).
+
+### Added
+- **`Surface::setNextPresentTime(steadyNs)`**: the next present shows on the first display refresh at or after that `std::chrono::steady_clock` time (`presentDrawable:atTime:`). Metal only; ignored on the other backends for now.
+- **Present timing on Metal**: `supportsPresentTiming()` is now true there, and presents tagged with `setNextPresentId()` come back from `getPastPresentTimings()` with the time they reached the display (`addPresentedHandler`, the drawable's `presentedTime`), in steady_clock nanoseconds. A frame that was never shown reports 0.
+- Test: `Surface.TaggedPresentsReportTheirTimesOnce`.
+
+### Changed
+- **Metal's `supportsPresentTiming()` returns true.** campello_widgets reports a frame's presentation itself where it's false; with this version it must report Metal's display times instead (it does from 0.53.0).
+
 ## [0.46.0] - 2026-12-20
 
 An app can link campello_gpu statically, into its own binary.

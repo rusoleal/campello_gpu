@@ -5,11 +5,42 @@
 #include <campello_gpu/texture_view.hpp>
 #include <campello_gpu/command_buffer.hpp>
 
+#include <chrono>
 #include <mutex>
+#include <utility>
+
+#include <mach/mach_time.h>
 
 using namespace systems::leal::campello_gpu;
 
 namespace {
+
+// Core Animation's clock (CACurrentMediaTime, presentedTime, the time given
+// to presentDrawable:atTime:) is mach_absolute_time in seconds; ours is
+// std::chrono::steady_clock. Converted through "now" on both.
+double machNowSeconds() {
+    static const double secondsPerTick = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return double(info.numer) / double(info.denom) / 1e9;
+    }();
+    return double(mach_absolute_time()) * secondsPerTick;
+}
+
+int64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+double mediaTimeFromSteadyNs(uint64_t steadyNs) {
+    return machNowSeconds() + double(int64_t(steadyNs) - steadyNowNs()) / 1e9;
+}
+
+uint64_t steadyNsFromMediaTime(double seconds) {
+    const int64_t ns = steadyNowNs() + int64_t((seconds - machNowSeconds()) * 1e9);
+    return ns > 0 ? uint64_t(ns) : 0;
+}
 
 void releaseDrawableLocked(MetalSurfaceData *data) {
     if (data->drawable) {
@@ -96,7 +127,20 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
     // Device::submit()'s scheduleNextPresent path gives. The command buffer
     // retains the drawable, so we drop our reference now.
     auto *cmdBuf = static_cast<MTL::CommandBuffer *>(commandBuffer->native);
-    cmdBuf->presentDrawable(data->drawable);
+    if (const uint32_t id = std::exchange(data->nextPresentId, 0u)) {
+        // Added before the present, as Core Animation requires.
+        std::shared_ptr<MetalSurfaceData::Timings> timings = data->timings;
+        data->drawable->addPresentedHandler([timings, id](MTL::Drawable *presented) {
+            const double t = presented->presentedTime();
+            std::lock_guard<std::mutex> lock(timings->mutex);
+            // 0: never shown (a later frame replaced it).
+            timings->done.push_back({id, t > 0.0 ? steadyNsFromMediaTime(t) : 0});
+        });
+    }
+    if (const uint64_t at = std::exchange(data->nextPresentTimeNs, uint64_t(0)))
+        cmdBuf->presentDrawableAtTime(data->drawable, mediaTimeFromSteadyNs(at));
+    else
+        cmdBuf->presentDrawable(data->drawable);
     releaseDrawableLocked(data);
     return true;
 }
@@ -134,10 +178,29 @@ void systems::leal::campello_gpu::Surface::setFrontBufferRendering(bool) {}
 bool systems::leal::campello_gpu::Surface::isFrontBufferRendering() const noexcept { return false; }
 
 // Present timing is Vulkan-only (see surface.hpp).
-bool systems::leal::campello_gpu::Surface::supportsPresentTiming() const noexcept { return false; }
-void systems::leal::campello_gpu::Surface::setNextPresentId(uint32_t) {}
+bool systems::leal::campello_gpu::Surface::supportsPresentTiming() const noexcept { return native != nullptr; }
+
+void systems::leal::campello_gpu::Surface::setNextPresentId(uint32_t id) {
+    auto *data = static_cast<MetalSurfaceData *>(native);
+    if (!data) return;
+    std::lock_guard<std::mutex> lock(data->mutex);
+    data->nextPresentId = id;
+}
+
+void systems::leal::campello_gpu::Surface::setNextPresentTime(uint64_t steadyNs) {
+    auto *data = static_cast<MetalSurfaceData *>(native);
+    if (!data) return;
+    std::lock_guard<std::mutex> lock(data->mutex);
+    data->nextPresentTimeNs = steadyNs;
+}
+
 std::vector<systems::leal::campello_gpu::PresentTiming>
-systems::leal::campello_gpu::Surface::getPastPresentTimings() { return {}; }
+systems::leal::campello_gpu::Surface::getPastPresentTimings() {
+    auto *data = static_cast<MetalSurfaceData *>(native);
+    if (!data) return {};
+    std::lock_guard<std::mutex> lock(data->timings->mutex);
+    return std::exchange(data->timings->done, {});
+}
 
 // Frame pacing is DirectX 12-only (see surface.hpp).
 bool systems::leal::campello_gpu::Surface::waitForNextFrame(uint32_t) { return true; }
