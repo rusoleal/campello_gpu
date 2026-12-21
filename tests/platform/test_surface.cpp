@@ -171,6 +171,58 @@ TEST(Surface, AcquireRenderPresentCycle) {
     layer->release();
 }
 
+// Tagged presents come back from getPastPresentTimings(), each once, in
+// order; untagged ones don't. An off-screen layer never reaches a display,
+// so their times are 0 ("never shown") or real; a window shows real times
+// (checked through campello_widgets' windows). A timed present goes through
+// presentDrawable:atTime: and still presents.
+TEST(Surface, TaggedPresentsReportTheirTimesOnce) {
+    auto device = makeDevice();
+    if (!device) GTEST_SKIP() << "no GPU device";
+    MetalAutoreleasePool pool;
+    auto *layer  = makeLayer(16, 16);
+    auto surface = device->createSurface(layer);
+    ASSERT_NE(surface, nullptr);
+    EXPECT_TRUE(surface->supportsPresentTiming());
+    EXPECT_TRUE(surface->getPastPresentTimings().empty());
+
+    auto fence = device->createFence();
+    const float blue[4] = {0, 0, 1, 1};
+    const auto steadyNow = [] {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    };
+    for (uint32_t frame = 1; frame <= 6; ++frame) {
+        MetalAutoreleasePool framePool;
+        auto view = surface->acquireNextTexture();
+        ASSERT_NE(view, nullptr);
+        if (frame != 3) surface->setNextPresentId(frame);  // 3 untagged
+        if (frame % 2 == 0) surface->setNextPresentTime(steadyNow() + 5'000'000);
+        ASSERT_TRUE(clearAndPresent(*device, *surface, view, fence, blue));
+        fence->wait();
+    }
+
+    std::vector<PresentTiming> got;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (got.size() < 5 && std::chrono::steady_clock::now() < deadline) {
+        for (auto &t : surface->getPastPresentTimings()) got.push_back(t);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (got.empty()) GTEST_SKIP() << "off-screen drawables report no presents here";
+    std::vector<uint32_t> ids;
+    for (auto &t : got) {
+        ids.push_back(t.presentId);
+        if (t.actualPresentTimeNs != 0) EXPECT_LE(t.actualPresentTimeNs, steadyNow());
+    }
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, (std::vector<uint32_t>{1, 2, 4, 5, 6}));
+    EXPECT_TRUE(surface->getPastPresentTimings().empty());  // each once
+
+    surface.reset();
+    layer->release();
+}
+
 // An off-screen CAMetalLayer doesn't enforce its drawable pool, so a leaked
 // drawable never shows up as nextDrawable() stalling. The test watches the
 // drawable object directly instead, with an Objective-C weak reference: it

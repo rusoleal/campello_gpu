@@ -639,6 +639,9 @@ bool Surface::supportsPresentTiming() const noexcept {
     return surfaceRef(native)->deviceData->pfnGetPastPresentationTiming != nullptr;
 }
 
+// Presents at a time: Metal only for now (see surface.hpp).
+void Surface::setNextPresentTime(uint64_t) {}
+
 void Surface::setNextPresentId(uint32_t id) {
     SurfaceData *s = surfaceRef(native).get();
     std::lock_guard<std::mutex> lock(s->mutex);
