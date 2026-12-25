@@ -4,6 +4,12 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.48.1] - 2026-12-25
+
+### Fixed
+- **DirectX: a device that owns its window (`createDefaultDevice(hwnd)`, `createDefaultDeviceForCoreWindow()`) has three swapchain buffers, was two**, as Vulkan already asks for. With two, a frame slightly longer than a refresh left the GPU waiting for a free buffer, and an integrated GPU lowered its clock while it waited, making the next frames longer still. A 1280x720 scene of about 17 to 19 ms of GPU work per frame went from about 20 to about 49 fps on an Intel Iris 550 (measured on 0.45.2 with this change). One more window-sized buffer of memory. `Surface` keeps two. Not tested on UWP or Xbox.
+- Tests: `DeviceWindow.*`, the first for this kind of window: presented pixels after any number of frames, window resizes, and minimising.
+
 ## [0.48.0] - 2026-12-21
 
 When the GPU finished a timed present, for campello_widgets' frame pacing to learn how early frames are ready (camera sync).

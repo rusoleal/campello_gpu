@@ -1468,6 +1468,64 @@ TEST(Surface, SurfaceRetainedByTheFrameRingIsReleasedWithTheDevice) {
     SUCCEED();
 }
 
+// The device's own swapchain (createDefaultDevice(hwnd)), presented by submit().
+
+namespace {
+
+void presentDeviceClear(Device &device, float r, float g, float b) {
+    pumpMessages();
+    auto view = device.getSwapchainTextureView();
+    ASSERT_NE(view, nullptr);
+    auto cmd = clearPass(device, view, r, g, b);
+    ASSERT_NE(cmd, nullptr);
+    device.submit(cmd);
+}
+
+} // namespace
+
+TEST(DeviceWindow, ShowsTheLatestFrameWhateverTheBuffer) {
+    // 1 to 7 frames: ends on every swapchain buffer, and an older one would
+    // show another colour.
+    TestWindow win(64, 64);
+    ASSERT_NE(win.hwnd, nullptr);
+    auto device = Device::createDefaultDevice(win.hwnd);
+    if (!device) GTEST_SKIP() << "no GPU device";
+    for (int frames = 1; frames <= 7; ++frames) {
+        for (int i = 1; i < frames; ++i) ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, 0, 1, 0));
+        const bool red = frames & 1;
+        ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, red ? 1.f : 0.f, 0, red ? 0.f : 1.f));
+        EXPECT_EQ(win.waitForCentrePixel(red ? kRed : kBlue), red ? kRed : kBlue) << frames << " frames";
+    }
+}
+
+TEST(DeviceWindow, FollowsWindowResizeAndKeepsPresenting) {
+    TestWindow win(64, 64);
+    ASSERT_NE(win.hwnd, nullptr);
+    auto device = Device::createDefaultDevice(win.hwnd);
+    if (!device) GTEST_SKIP() << "no GPU device";
+    const int sizes[][2] = {{200, 100}, {31, 57}, {400, 300}, {64, 64}};
+    for (int i = 0; i < 8; ++i) {
+        SetWindowPos(win.hwnd, nullptr, 0, 0, sizes[i % 4][0], sizes[i % 4][1], SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const bool red = i & 1;
+        // A different number of frames each time, so resizes meet every buffer.
+        for (int n = 0; n <= i % 3; ++n) ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, red ? 1.f : 0.f, 0, red ? 0.f : 1.f));
+        EXPECT_EQ(win.waitForCentrePixel(red ? kRed : kBlue), red ? kRed : kBlue) << "resize " << i;
+    }
+}
+
+TEST(DeviceWindow, PresentsAgainAfterMinimising) {
+    TestWindow win(64, 64);
+    ASSERT_NE(win.hwnd, nullptr);
+    auto device = Device::createDefaultDevice(win.hwnd);
+    if (!device) GTEST_SKIP() << "no GPU device";
+    ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, 1, 0, 0));
+    ShowWindow(win.hwnd, SW_SHOWMINNOACTIVE);
+    for (int i = 0; i < 5; ++i) ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, 1, 0, 0));
+    ShowWindow(win.hwnd, SW_SHOWNOACTIVATE);
+    for (int i = 0; i < 4; ++i) ASSERT_NO_FATAL_FAILURE(presentDeviceClear(*device, 0, 1, 0));
+    EXPECT_EQ(win.waitForCentrePixel(kGreen), kGreen);
+}
+
 #elif defined(__linux__) && defined(CAMPELLO_GPU_TEST_LINUX_WSI)
 
 // Vulkan on Linux desktop, through both window systems campello_widgets
