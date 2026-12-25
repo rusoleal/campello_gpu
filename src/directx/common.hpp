@@ -77,7 +77,10 @@ struct DeviceData {
     // Swapchain (only when a window handle is provided at creation)
     HWND                    hwnd              = nullptr;
     IDXGISwapChain3*        swapChain         = nullptr;
-    static constexpr UINT   kFrameCount       = 2;
+    // 3 (not 2): with two, a frame that just misses a refresh leaves the GPU no
+    // free buffer until the next one, and an integrated GPU lowers its clock
+    // while it idles, so the next frames miss too.
+    static constexpr UINT   kFrameCount       = 3;
     ID3D12Resource*         renderTargets[kFrameCount] = {};
     ID3D12DescriptorHeap*   rtvHeap           = nullptr;   // swapchain RTVs
     UINT                    rtvDescSize       = 0;
