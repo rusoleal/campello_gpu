@@ -18,10 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # No arm64 macOS: those machines are too scarce (jobs time out).
           - os: macos-15-intel
             name: macOS Intel (x86_64)
-          - os: macos-latest
-            name: macOS
           - os: ubuntu-latest
             name: Linux
           - os: ubuntu-24.04-arm
@@ -116,7 +115,9 @@ jobs:
   # ---------------------------------------------------------------------------
   metal-integration:
     name: Metal integration tests (macOS)
-    runs-on: macos-15
+    # An Intel machine: the arm64 ones (macos-15, macos-latest) are too scarce,
+    # jobs time out waiting for one. As in campello_renderer.
+    runs-on: macos-15-intel
 
     steps:
       - uses: actions/checkout@v6
@@ -138,7 +139,9 @@ jobs:
   # ---------------------------------------------------------------------------
   build-ios:
     name: Build check (iOS / Metal)
-    runs-on: macos-15
+    # An Intel machine: the arm64 ones (macos-15, macos-latest) are too scarce,
+    # jobs time out waiting for one. As in campello_renderer.
+    runs-on: macos-15-intel
 
     steps:
       - uses: actions/checkout@v6
