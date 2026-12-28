@@ -13,8 +13,8 @@ TextureView::TextureView(void *pd) {
 TextureView::~TextureView() {
     auto data = (TextureViewHandle *)native;
     if (data->owned && data->imageView != VK_NULL_HANDLE) {
-        // Deferred, not immediate -- see PendingTextureDestroy's doc
-        // comment in common.hpp (same reasoning as Texture::~Texture()).
+        // Deferred, not immediate -- the GPU may still use it (as
+        // Texture::~Texture()).
         // Uses data->deviceData (copied at creation time), NOT
         // data->ownerTexture->deviceData -- a TextureView's lifetime is
         // independent of its owning Texture's, so ownerTexture can already
@@ -22,10 +22,9 @@ TextureView::~TextureView() {
         // Texture::~Texture()) by the time THIS view is destroyed. See
         // deviceData's doc comment in texture_view_handle.hpp.
         if (data->deviceData) {
-            DeviceData::PendingTextureDestroy pd;
-            pd.view = data->imageView;
-            std::lock_guard<std::mutex> lock(data->deviceData->gpu_mutex);
-            data->deviceData->pendingTextureDestroys[data->deviceData->currentFrameGen].push_back(pd);
+            Transfers::Dropped dropped;
+            dropped.view = data->imageView;
+            data->deviceData->transfers.drop(dropped);
         } else {
             vkDestroyImageView(data->device, data->imageView, nullptr);
         }

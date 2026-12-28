@@ -221,14 +221,10 @@ bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void* data, uint6
         return false;
     }
 
-    // mapAsync resolves once the GPU has finished the submitted copy.
-    WGPUAsyncResult result;
-    wgpuBufferMapAsync(rb.buffer, WGPUMapMode_Read, 0, static_cast<size_t>(rb.bufferSize),
-                       makeCallbackInfo<WGPUBufferMapCallbackInfo>(&result));
-    waitForAsync(result);
-
-    bool ok = result.status == static_cast<int>(WGPUMapAsyncStatus_Success) &&
-              copyOutReadback(rb, data);
+    // The map resolves once the GPU has finished the submitted copy.
+    auto map = startMapRead(rb.buffer, rb.bufferSize);
+    waitForAsync(map->result, "Texture::download");
+    const bool ok = map->ok() && copyOutReadback(rb, data);
     wgpuBufferRelease(rb.buffer);
     return ok;
 }
@@ -236,26 +232,15 @@ bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void* data, uint6
 void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, uint64_t length,
                             std::function<void(bool)> callback) {
     auto* handle = static_cast<TextureHandle*>(native);
-    if (!handle->deviceData || !handle->deviceData->device || !handle->deviceData->queue) {
-        callback(false);
-        return;
-    }
-
     TextureReadback rb;
-    if (!submitTextureReadback(handle, mipLevel, arrayLayer, length, rb)) {
-        if (rb.buffer) wgpuBufferRelease(rb.buffer);
-        callback(false);
-        return;
-    }
-
-    auto* result = newAsyncResult([rb, data, callback = std::move(callback)](WGPUAsyncResult& r) {
-        bool ok = r.status == static_cast<int>(WGPUMapAsyncStatus_Success) &&
-                  copyOutReadback(rb, data);
-        wgpuBufferRelease(rb.buffer);
-        callback(ok);
-    });
-    wgpuBufferMapAsync(rb.buffer, WGPUMapMode_Read, 0, static_cast<size_t>(rb.bufferSize),
-                       makeCallbackInfo<WGPUBufferMapCallbackInfo>(result));
+    std::shared_ptr<PendingMap> map;
+    if (submitTextureReadback(handle, mipLevel, arrayLayer, length, rb)) map = startMapRead(rb.buffer, rb.bufferSize);
+    handle->deviceData->events.add([map] { return !map || map->result.done; },
+                                   [map, rb, data, callback = std::move(callback)](bool ok) {
+                                       ok = ok && map && map->ok() && copyOutReadback(rb, data);
+                                       if (rb.buffer) wgpuBufferRelease(rb.buffer);
+                                       if (callback) callback(ok);
+                                   });
 }
 
 uint32_t Texture::getDepthOrarrayLayers() {

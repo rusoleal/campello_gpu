@@ -48,6 +48,20 @@ static void check(bool ok, const char* what) {
     if (!ok) g_failures++;
 }
 
+// getGPUExecutionTime() is 0 until the GPU is done: wait for it as an app would.
+static uint64_t gpuTime(const std::shared_ptr<Device>& device, const std::shared_ptr<CommandBuffer>& cmd) {
+    static uint64_t ns;
+    static bool done;
+    ns = 0;
+    done = false;
+    cmd->getGPUExecutionTimeAsync([](uint64_t t) { ns = t; done = true; });
+    for (int i = 0; i < 5000 && !done; i++) {
+        device->processEvents();
+        emscripten_sleep(1);
+    }
+    return ns;
+}
+
 static const char* kDoubleWGSL = R"(
 @group(0) @binding(0) var<storage, read_write> data: array<f32>;
 @compute @workgroup_size(64)
@@ -149,7 +163,7 @@ static void testCompute(std::shared_ptr<Device> device) {
 
     // 0 when the adapter lacks "timestamp-query"; informational only.
     printf("INFO compute getGPUExecutionTime = %llu ns\n",
-           (unsigned long long)cmd->getGPUExecutionTime());
+           (unsigned long long)gpuTime(device, cmd));
 }
 
 // Counts the page's createQuerySet() and GPUQuerySet.destroy() calls.
@@ -181,7 +195,7 @@ static void testTimestampQueriesReused(std::shared_ptr<Device> device) {
         auto cmd = encoder->finish();
         device->submit(cmd);
         // Two in flight, as an app drawing frames has.
-        if (i % 2 == 1) timedNs += cmd->getGPUExecutionTime();
+        if (i % 2 == 1) timedNs += gpuTime(device, cmd);
     }
     device->waitForIdle();
 
@@ -526,7 +540,10 @@ static void testDownloadAsync(std::shared_ptr<Device> device) {
     static bool done = false, ok = false;
     auto buffer = device->createBuffer(sizeof(src), BufferUsage::uniform, src);
     buffer->downloadAsync(0, sizeof(src), dst, [](bool success) { ok = success; done = true; });
-    for (int i = 0; i < 5000 && !done; i++) emscripten_sleep(1);
+    for (int i = 0; i < 5000 && !done; i++) {
+        device->processEvents();
+        emscripten_sleep(1);
+    }
     check(done && ok && memcmp(src, dst, sizeof(src)) == 0, "buffer: downloadAsync() delivers data");
 }
 

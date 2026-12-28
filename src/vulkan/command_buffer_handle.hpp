@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -8,6 +9,16 @@
 namespace systems::leal::campello_gpu {
 
     struct DeviceData;  // Forward declaration
+
+    /// The two timestamps around a command buffer. Shared with the results
+    /// still waiting for Device::processEvents().
+    struct TimingPool {
+        VkDevice    device;
+        VkQueryPool pool;
+        TimingPool(VkDevice d, VkQueryPool p) : device(d), pool(p) {}
+        TimingPool(const TimingPool&) = delete;
+        ~TimingPool() { vkDestroyQueryPool(device, pool, nullptr); }
+    };
 
     struct CommandBufferHandle {
         VkDevice        device;
@@ -37,15 +48,14 @@ namespace systems::leal::campello_gpu {
         // GPU timing data
         uint64_t gpuStartTimestamp = 0;
         uint64_t gpuEndTimestamp = 0;
-        bool hasTimingData = false;
-        // True once this command buffer has been handed to vkQueueSubmit.
-        // getGPUExecutionTime() must not query timestamp results before this
-        // -- the timestamp-writing commands are only *recorded*, not
-        // executed, until submission, so the query can never become
-        // available and VK_QUERY_RESULT_WAIT_BIT would block forever.
-        bool submitted = false;
+        /// The submission (see Transfers), 0 until submit().
+        uint64_t serial = 0;
+        /// VulkanBufferHandle::lastCopy of the buffers it copies into.
+        std::vector<std::shared_ptr<std::atomic<uint64_t>>> copiedInto;
+        /// Waited for by the submission: external images' acquire fences.
+        std::vector<VkSemaphore> waitSemaphores;
         float timestampPeriod = 1.0f;  // Nanoseconds per tick
-        VkQueryPool queryPool = VK_NULL_HANDLE;  // If we allocated a dedicated pool
+        std::shared_ptr<TimingPool> timing;  // null without timing
         uint32_t queryStartIndex = 0;
         uint32_t queryEndIndex = 1;
     };

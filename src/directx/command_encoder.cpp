@@ -34,6 +34,7 @@ CommandEncoder::~CommandEncoder() {
     // Never finished: none of its barriers will execute, so the Surface back
     // buffers it began rendering into are still in PRESENT on the GPU.
     for (TextureHandle* th : h->surfaceImages) th->currentState = D3D12_RESOURCE_STATE_PRESENT;
+    if (h->recording) --h->deviceData->recordings;
     // If finish() was not called the list is still open — close it.
     if (h->cmdList)   { h->cmdList->Close(); h->cmdList->Release(); }
     if (h->allocator) h->allocator->Release();
@@ -211,6 +212,7 @@ void CommandEncoder::copyBufferToBuffer(
     auto* dst  = static_cast<BufferHandle*>(destination->native);
     h->cmdList->CopyBufferRegion(dst->resource, destinationOffset,
                                   src->resource, sourceOffset, size);
+    if (dst->lastCopy) h->copiedInto.push_back(dst->lastCopy);
 }
 
 // The copies below transition one subresource COMMON -> COPY_* -> COMMON,
@@ -457,6 +459,7 @@ void CommandEncoder::copyTextureToBuffer(
     // D3D12's own 256-aligned pitch whatever the caller asked for).
     transitionSubresource(h->cmdList, src->resource, subresource,
                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (dst->lastCopy) h->copiedInto.push_back(dst->lastCopy);
     copyBufferTexture(h, false, dst->resource, destinationOffset,
                       bytesPerRow > 0 ? bytesPerRow : rowSizeInBytes,   // 0: tightly packed
                       footprint.Footprint, numRows, rowSizeInBytes, srcLoc, 0, 0);
@@ -975,6 +978,9 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     cbh->cmdList            = h->cmdList;
     cbh->allocator          = h->allocator;
     cbh->deviceData         = h->deviceData;
+    cbh->copiedInto         = std::move(h->copiedInto);
+    cbh->recording          = h->recording;
+    h->recording            = false;
     cbh->stagingResources   = std::move(h->stagingResources);
     
     // Transfer timing resources

@@ -76,7 +76,7 @@ void ComputePassEncoder::dispatchWorkgroupsIndirect(std::shared_ptr<Buffer> indi
                                                      uint64_t indirectOffset) {
     auto data   = (ComputePassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
-    auto bufHandle = (BufferHandle *)indirectBuffer->native;
+    auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     vkCmdDispatchIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset);
 }
 

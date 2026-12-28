@@ -1,6 +1,7 @@
 // Platform integration tests for CommandBuffer GPU timing.
 
 #include <gtest/gtest.h>
+#include "process_events.hpp"
 #include <campello_gpu/device.hpp>
 #include <campello_gpu/command_encoder.hpp>
 #include <campello_gpu/command_buffer.hpp>
@@ -63,7 +64,7 @@ TEST(CommandBuffer, GetGPUExecutionTimeWorksAfterSubmission) {
     // Submit and wait
     device->submit(cmdBuffer);
     
-    // After submission and completion, we might have timing data
+    // Once the GPU is done, we might have timing data
     // (Metal provides this, Vulkan/DirectX may return 0 until implemented)
     uint64_t gpuTime = cmdBuffer->getGPUExecutionTime();
     
@@ -100,6 +101,7 @@ TEST(CommandBuffer, GetGPUExecutionTimeAsyncWorksAfterSubmission) {
         callbackTime = nanoseconds;
     });
 
+    processEventsUntil(*device, [&] { return callbackOk; });
     EXPECT_TRUE(callbackOk);
     // Either 0 (not implemented) or positive (timing available)
     (void)callbackTime;

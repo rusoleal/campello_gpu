@@ -11,7 +11,9 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/vulkan/device.cpp
     src/vulkan/external_image.cpp
     src/vulkan/surface.cpp
+    src/common/wait_diagnostics.cpp
     src/vulkan/fence.cpp
+    src/vulkan/transfers.cpp
     src/vulkan/adapter.cpp
     src/vulkan/buffer.cpp
     src/vulkan/texture.cpp

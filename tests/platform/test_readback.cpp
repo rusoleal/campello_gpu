@@ -5,6 +5,7 @@
 // Requires a real GPU device (BUILD_INTEGRATION_TESTS=ON).
 
 #include <gtest/gtest.h>
+#include "process_events.hpp"
 #include <campello_gpu/buffer.hpp>
 #include <campello_gpu/command_encoder.hpp>
 #include <campello_gpu/device.hpp>
@@ -81,16 +82,6 @@ void expectPaddedRows(const std::vector<uint8_t>& bytes) {
                     << "x=" << x << " y=" << y << " c=" << c;
 }
 
-// One turn of a frame loop: on the web, the browser's event loop must run
-// for the queue's callbacks to arrive.
-void yieldBriefly() {
-#if defined(__EMSCRIPTEN__)
-    emscripten_sleep(1);
-#else
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-#endif
-}
-
 std::shared_ptr<Buffer> makeReadbackBuffer(Device& device) {
     return device.createBuffer(kBytesPerRow * kHeight,
         static_cast<BufferUsage>(static_cast<int>(BufferUsage::mapRead) |
@@ -122,7 +113,7 @@ TEST(Readback, CopyTextureToBufferHonoursBytesPerRow) {
 }
 
 // The non-blocking pattern: record the copy, submit with a fence, carry on;
-// once isSignaled() (a poll), downloadAsync() reads the mapRead buffer.
+// once isSignaled() (a poll), downloadAsync() and processEvents() read the mapRead buffer.
 TEST(Readback, FencedCopyThenDownloadAsync) {
     auto device = tryCreateDevice();
     if (!device) GTEST_SKIP() << "No device on this platform";
@@ -138,7 +129,7 @@ TEST(Readback, FencedCopyThenDownloadAsync) {
 
     // Poll as a frame loop would, yielding between polls.
     for (int i = 0; i < 5000 && !fence->isSignaled(); ++i) {
-        yieldBriefly();
+        sleepBriefly();
     }
     ASSERT_TRUE(fence->isSignaled());
 
@@ -149,9 +140,7 @@ TEST(Readback, FencedCopyThenDownloadAsync) {
         ++calls;
         ok = success;
     });
-    for (int i = 0; i < 5000 && calls == 0; ++i) {
-        yieldBriefly();
-    }
+    processEventsUntil(*device, [&] { return calls != 0; });
     ASSERT_EQ(calls, 1);
     ASSERT_TRUE(ok);
     expectPaddedRows(bytes);

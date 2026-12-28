@@ -33,9 +33,11 @@ uint64_t Buffer::getLength() {
 }
 
 bool Buffer::upload(uint64_t offset, uint64_t length, void* data) {
-    if (!native || !data) return false;
+    if (!native) return false;
     auto* h = static_cast<BufferHandle*>(native);
-    if (offset + length > h->size) return false;
+    if (offset > h->size || length > h->size - offset) return false;
+    if (length == 0) return true;
+    if (!data) return false;
     if (h->mapped) {
         std::memcpy(static_cast<uint8_t*>(h->mapped) + offset, data, length);
         return true;
@@ -43,7 +45,7 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void* data) {
     // A default-heap (storage) buffer isn't CPU-visible: copied into on the
     // GPU, from a staging buffer, as Texture::upload() does. It's in COMMON
     // (Device::createBuffer()), which promotes to COPY_DEST.
-    if (h->isReadback || !h->deviceData || length == 0) return false;
+    if (h->isReadback || !h->deviceData) return false;
     return h->deviceData->upload(length,
         [&](void* staging) { std::memcpy(staging, data, length); },
         [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging) {
@@ -51,97 +53,56 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void* data) {
         });
 }
 
-bool Buffer::download(uint64_t offset, uint64_t length, void* data) {
-    if (!native || !data) return false;
-    auto* h = static_cast<BufferHandle*>(native);
-    if (!h->resource) return false;
-    if (offset + length > h->size) return false;
+// The copy a download reads, for buffers the CPU can't read directly.
+static std::shared_ptr<DeviceData::Readback> startRead(BufferHandle* h, uint64_t offset, uint64_t length) {
+    return h->deviceData->readBack(length, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* readback) {
+        list->CopyBufferRegion(readback, 0, h->resource, offset, length);
+    });
+}
 
-    // For readback heaps, map and copy directly
+static bool canRead(BufferHandle* h, uint64_t offset, uint64_t length, void* data) {
+    return data && h->resource && h->deviceData && offset <= h->size && length <= h->size - offset;
+}
+
+bool Buffer::download(uint64_t offset, uint64_t length, void* data) {
+    if (!native) return false;
+    auto* h = static_cast<BufferHandle*>(native);
+    if (!canRead(h, offset, length, data)) return false;
+    if (length == 0) return true;
+
     if (h->isReadback && h->mapped) {
+        h->deviceData->waitForFenceValue(*h->lastCopy, "Buffer::download");
         std::memcpy(data, static_cast<uint8_t*>(h->mapped) + offset, length);
         return true;
     }
-
-    // For upload/default heaps, we need to create a temporary readback buffer
-    // and copy data to it first. This requires a command list and queue.
-    if (!h->device || !h->queue) return false;
-
-    // Create a readback buffer
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_READBACK;
-
-    D3D12_RESOURCE_DESC rd = {};
-    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width            = (length + 255) & ~255ULL;  // align to 256 bytes
-    rd.Height           = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels        = 1;
-    rd.Format           = DXGI_FORMAT_UNKNOWN;
-    rd.SampleDesc.Count = 1;
-    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    ID3D12Resource* readbackBuf = nullptr;
-    if (FAILED(h->device->CreateCommittedResource(
-            &hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr, IID_PPV_ARGS(&readbackBuf)))) return false;
-
-    // Create a command list to copy the data
-    ID3D12CommandAllocator* alloc = nullptr;
-    ID3D12GraphicsCommandList* list = nullptr;
-    if (FAILED(h->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  IID_PPV_ARGS(&alloc)))) {
-        readbackBuf->Release();
-        return false;
-    }
-    if (FAILED(h->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                             alloc, nullptr, IID_PPV_ARGS(&list)))) {
-        alloc->Release();
-        readbackBuf->Release();
-        return false;
-    }
-
-    // Copy from source buffer to readback buffer
-    list->CopyBufferRegion(readbackBuf, 0, h->resource, offset, length);
-
-    if (FAILED(list->Close())) {
-        list->Release();
-        alloc->Release();
-        readbackBuf->Release();
-        return false;
-    }
-
-    // Execute and wait
-    ID3D12CommandList* lists[] = { list };
-    h->queue->ExecuteCommandLists(1, lists);
-
-    ID3D12Fence* fence = nullptr;
-    h->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-    h->queue->Signal(fence, 1);
-    if (fence->GetCompletedValue() < 1) {
-        HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        fence->SetEventOnCompletion(1, event);
-        WaitForSingleObject(event, INFINITE);
-        CloseHandle(event);
-    }
-
-    // Map and copy data
-    void* mapped = nullptr;
-    D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(length) };
-    if (SUCCEEDED(readbackBuf->Map(0, &readRange, &mapped))) {
-        std::memcpy(data, mapped, length);
-        readbackBuf->Unmap(0, nullptr);
-    }
-
-    fence->Release();
-    list->Release();
-    alloc->Release();
-    readbackBuf->Release();
-    return true;
+    auto readback = startRead(h, offset, length);
+    if (!readback) return false;
+    h->deviceData->waitForTransfer(readback->serial, "Buffer::download");
+    return readback->read(length, [&](const uint8_t* bytes) { std::memcpy(data, bytes, length); });
 }
 
 void Buffer::downloadAsync(uint64_t offset, uint64_t length, void* data,
                            std::function<void(bool)> callback) {
-    callback(download(offset, length, data));
+    auto* h = static_cast<BufferHandle*>(native);
+    DeviceData* d = h->deviceData;
+    const bool valid = canRead(h, offset, length, data);
+    if (valid && h->isReadback && h->mapped) {
+        d->events.add([d, value = h->lastCopy->load()] { return d->isDone(value); },
+                      [self = shared_from_this(), h, offset, length, data, callback = std::move(callback)](bool ok) {
+                          if (ok) std::memcpy(data, static_cast<uint8_t*>(h->mapped) + offset, length);
+                          if (callback) callback(ok);
+                      });
+        return;
+    }
+    std::shared_ptr<DeviceData::Readback> readback;
+    if (valid && length > 0) readback = startRead(h, offset, length);
+    const bool started = readback || (valid && length == 0);
+    d->events.add([d, readback] { return !readback || d->isTransferDone(readback->serial); },
+                  [readback, started, length, data, callback = std::move(callback)](bool ok) {
+                      ok = ok && started;
+                      if (ok && readback) {
+                          ok = readback->read(length, [&](const uint8_t* bytes) { std::memcpy(data, bytes, length); });
+                      }
+                      if (callback) callback(ok);
+                  });
 }

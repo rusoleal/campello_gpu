@@ -25,7 +25,11 @@
 #define LOG_ERROR(fmt, ...) std::fprintf(stderr, "[campello_gpu] " fmt "\n", ##__VA_ARGS__)
 #endif
 #include <campello_gpu/metrics.hpp>
+#include <campello_gpu/buffer.hpp>
 #include <campello_gpu/command_buffer.hpp>
+#include "transfers.hpp"
+#include "../common/event_queue.hpp"
+#include "../common/wait_scope.hpp"
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <campello_gpu/platform/linux_dmabuf.hpp>
 #endif
@@ -331,14 +335,7 @@ namespace systems::leal::campello_gpu {
         // so the first use of each slot needs no wait.
         VkFence     inFlightFences[kFramesInFlight] = {};
         // Atomic (not plain uint32_t): written by beginFrameRing() on the
-        // main/raster thread without holding gpu_mutex (the wait it does
-        // under is already the real synchronization for its own callers),
-        // but read from Texture::~Texture()/TextureView::~TextureView()
-        // under gpu_mutex, which can run on any thread that drops the last
-        // shared_ptr to a Texture -- including an ImageLoader worker
-        // thread, via ImageCache::get() expiring an entry mid-decode (see
-        // pendingTextureDestroys' doc comment). A plain uint32_t read
-        // there raced the unguarded write here.
+        // main/raster thread, read by createBindGroup() on any thread.
         std::atomic<uint32_t> currentFrameGen{0};
         // Keeps each generation's CommandBuffer -- and therefore the GPU
         // resources it references (command buffer, staging buffers,
@@ -348,34 +345,6 @@ namespace systems::leal::campello_gpu {
         // from it is undefined behavior; this is what makes it safe for
         // submit() to no longer call vkQueueWaitIdle every frame.
         std::shared_ptr<CommandBuffer> genCommandBuffer[kFramesInFlight];
-
-        // Raw Vulkan handles a Texture/TextureView destructor wants
-        // destroyed, queued instead of destroyed immediately -- see
-        // pendingTextureDestroys' doc comment just below for why.
-        struct PendingTextureDestroy {
-            VkImageView    view   = VK_NULL_HANDLE;
-            VkImage        image  = VK_NULL_HANDLE;
-            VkDeviceMemory memory = VK_NULL_HANDLE;
-        };
-        // Deferred-destruction queue for Texture/TextureView Vulkan
-        // resources, indexed by the ring slot active when the C++ object
-        // was destroyed. Texture::~Texture()/TextureView::~TextureView()
-        // push here instead of calling vkDestroyImage(View)/vkFreeMemory
-        // directly -- those objects can be dropped (e.g. ImageCache
-        // replacing a cached entry) while a just-submitted, not-yet-
-        // GPU-complete command buffer still references their image/view,
-        // which is exactly the UB
-        // VUID-vkDestroyImage-image-01000/VUID-vkDestroyImageView-imageView-01026
-        // warn about -- immediate destruction was reachable within
-        // microseconds of a draw that referenced the same resource.
-        // beginFrameRing() below drains slot `nextGen` right where it
-        // already releases genCommandBuffer[nextGen] -- the same place
-        // that slot's fence is proven signaled -- so this mirrors
-        // genCommandBuffer[]'s exact lifetime/safety argument instead of
-        // introducing a new one. Guarded by gpu_mutex: destructors can run
-        // on any thread (e.g. ImageLoader's worker pool), while
-        // beginFrameRing() drains from the main/raster thread.
-        std::vector<PendingTextureDestroy> pendingTextureDestroys[kFramesInFlight];
 
         // One pool per frames-in-flight ring slot, NOT a single shared
         // pool -- Device::createBindGroup() allocates a fresh descriptor
@@ -572,6 +541,15 @@ namespace systems::leal::campello_gpu {
         // touch the pool.
         std::vector<VkCommandBuffer> deferredCommandBufferFrees;
 
+        // Upload and download copies, staging memory and the destruction of
+        // dropped objects: everything that depends on what the GPU has done.
+        Transfers transfers;
+        // Results waiting for Device::processEvents().
+        detail::EventQueue events;
+        // The legacy swapchain went out of date (seen while presenting or
+        // acquiring); createCommandEncoder() rebuilds it, as that may wait.
+        std::atomic<bool> swapchainOutOfDate{false};
+
 #ifdef __ANDROID__
         // AHardwareBuffer import (Device::copyAHardwareBufferToTexture(),
         // android_hardware_buffer.cpp): enabled at device creation when the
@@ -580,13 +558,14 @@ namespace systems::leal::campello_gpu {
         // imported buffers) is created on first use.
         bool ahbImportEnabled = false;
         bool queueFamilyForeignEnabled = false;
+        PFN_vkImportSemaphoreFdKHR pfnImportSemaphoreFd = nullptr;  // null: not supported
         struct AhbConverter *ahbConverter = nullptr;
 #endif
 
         // ── Frame lock: one command buffer *recording* at a time ──────────
         //
         // The frames-in-flight ring below (currentFrameGen, descriptorPools,
-        // genCommandBuffer, pendingTextureDestroys, the per-slot fences and
+        // genCommandBuffer, the per-slot fences and
         // semaphores) and commandPool assume one recording thread: e.g.
         // beginFrameRing() resets descriptorPools[nextGen] after waiting
         // that slot's fence, which is still signaled from its previous use
@@ -611,13 +590,16 @@ namespace systems::leal::campello_gpu {
 
         /// Waits (bounded, like the other ring waits) until no other thread
         /// is recording. Returns false on timeout: the caller skips the frame.
-        bool acquireFrameLock() {
+        /// With `mayWait` false: returns false instead of waiting.
+        bool acquireFrameLock(bool mayWait) {
             std::unique_lock<std::mutex> lock(frameLockMutex);
             const auto self = std::this_thread::get_id();
-            const bool ok = frameLockCv.wait_for(
-                lock, std::chrono::nanoseconds(kWaitTimeoutNs),
-                [&] { return frameLockDepth == 0 || frameLockOwner == self; });
-            if (!ok) return false;
+            auto free = [&] { return frameLockDepth == 0 || frameLockOwner == self; };
+            if (!free()) {
+                if (!mayWait) return false;
+                detail::WaitScope wait("Device::createCommandEncoder");
+                if (!frameLockCv.wait_for(lock, std::chrono::nanoseconds(kWaitTimeoutNs), free)) return false;
+            }
             frameLockOwner = self;
             ++frameLockDepth;
             return true;
@@ -655,17 +637,23 @@ namespace systems::leal::campello_gpu {
         // hang with no way back, which is worse than dropping a frame.
         // kWaitTimeoutNs bounds all three so a stuck frame degrades to
         // "skip this frame, try again next vsync" instead. Returns
-        // kInvalidGen on timeout.
+        // kInvalidGen on timeout, or at once if it would wait and `mayWait`
+        // is false.
         static constexpr uint64_t kWaitTimeoutNs = 3'000'000'000ULL; // 3s
         static constexpr uint32_t kInvalidGen = UINT32_MAX;
-        uint32_t beginFrameRing() {
+        uint32_t beginFrameRing(bool mayWait) {
             uint32_t nextGen = (currentFrameGen + 1) % kFramesInFlight;
-            if (inFlightFences[nextGen] != VK_NULL_HANDLE) {
+            if (inFlightFences[nextGen] != VK_NULL_HANDLE &&
+                vkGetFenceStatus(device, inFlightFences[nextGen]) != VK_SUCCESS) {
+                if (!mayWait) return kInvalidGen;
+                detail::WaitScope wait("Device::createCommandEncoder");
                 VkResult waitResult = vkWaitForFences(device, 1, &inFlightFences[nextGen],
                                                        VK_TRUE, kWaitTimeoutNs);
                 if (waitResult != VK_SUCCESS) {
                     return kInvalidGen;
                 }
+            }
+            {
                 // Deliberately NOT resetting inFlightFences[nextGen] here.
                 // The swapchain can have more images than kFramesInFlight
                 // ring slots (e.g. 4 images, 2 slots), so some
@@ -693,20 +681,6 @@ namespace systems::leal::campello_gpu {
             if (descriptorPools[nextGen] != VK_NULL_HANDLE) {
                 vkResetDescriptorPool(device, descriptorPools[nextGen], 0);
             }
-            // Same proof of GPU completion as genCommandBuffer[nextGen]
-            // above -- now actually destroy whatever Texture/TextureView
-            // destructors deferred into this slot. See
-            // pendingTextureDestroys' doc comment.
-            std::vector<PendingTextureDestroy> toDestroy;
-            {
-                std::lock_guard<std::mutex> lock(gpu_mutex);
-                toDestroy.swap(pendingTextureDestroys[nextGen]);
-            }
-            for (auto& pd : toDestroy) {
-                if (pd.view   != VK_NULL_HANDLE) vkDestroyImageView(device, pd.view, nullptr);
-                if (pd.image  != VK_NULL_HANDLE) vkDestroyImage(device, pd.image, nullptr);
-                if (pd.memory != VK_NULL_HANDLE) vkFreeMemory(device, pd.memory, nullptr);
-            }
             // Every submission older than this ring's is done (the wait
             // above), so a framebuffer unused for kFramebufferMaxAge rings
             // is no longer referenced by the GPU.
@@ -732,6 +706,7 @@ namespace systems::leal::campello_gpu {
      */
     struct VulkanFenceData {
         VkDevice device       = VK_NULL_HANDLE;
+        DeviceData* deviceData = nullptr;
         VkFence  fence        = VK_NULL_HANDLE;
         // Keeps the last CommandBuffer submitted against this fence alive until
         // it's safe to release — see Device::submit()'s assignment to this field

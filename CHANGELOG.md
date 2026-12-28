@@ -4,9 +4,39 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+Every function is either blocking or non-blocking, the same on every backend, and says so in its comment. The README has the table ("Blocking and non-blocking calls"). Some calls had to change for that, hence the major version.
+
+### Changed (breaking)
+- **Results of `Buffer::downloadAsync()`, `Texture::downloadAsync()` and `CommandBuffer::getGPUExecutionTimeAsync()` arrive in the new `Device::processEvents()`**, on the thread that calls it, and nowhere else. On Metal, Vulkan and Direct3D 12 they used to wait for the GPU and call back before returning; on the web they called back from the browser's event loop. **Call `processEvents()` once a frame, or the callbacks never run.**
+- **`CommandBuffer::getGPUExecutionTime()` never waits**: it's 0 until the GPU is done. Call it after `Fence::wait()` / `isSignaled()`, or use the asynchronous one.
+- **`Buffer::upload()` refuses a range outside the buffer on Metal and Vulkan too** (returns false; it wrote past the end). An empty upload succeeds everywhere.
+- **`Buffer::download()` on Direct3D 12 and Metal waits for the work submitted before it** when the buffer is `mapRead`, as on Vulkan and the web. It returned whatever was there. No fence is needed any more, on any backend.
+- Direct3D 12: the wait for the display is in `Surface::acquireNextTexture()` (`createCommandEncoder()` for a device that owns its window). It was in `submit()`, inside `Present()`.
+- Vulkan: a device's own swapchain is rebuilt after a resize in `createCommandEncoder()`, not in `submit()`.
+- WebGPU: `mapRead` and `mapWrite` buffers are ordinary ones that are never mapped themselves, so a submit may use one while a download of it is under way.
+
 ### Added
+- **`Device::processEvents()`**, see above. Destroying the `Device` calls the callbacks still waiting with a failure.
+- **`Device::tryCreateCommandEncoder()`**: `nullptr` where `createCommandEncoder()` would wait.
+- **`campello_gpu/wait_diagnostics.hpp`**: `setSlowWaitReport()` reports waits longer than a limit, with the function's name (on in debug builds of the library: 2 ms, to the log); `blockingWaitCount()` counts a thread's waits, for tests.
 - **HarmonyOS (build support, not yet run on a device).** The Vulkan backend builds with the OpenHarmony SDK (`ohos.cmake`, API 20): surfaces from an `OHNativeWindow*` through `VK_OHOS_surface`, for both `createDefaultDevice()` and `createSurface()`, and logging to hilog. `OH_NativeBuffer` import isn't implemented: `supportsExternalImage()` returns false. CI compiles it, with the tests, for `arm64-v8a` and `x86_64`.
 - **`examples/harmonyos`**: a triangle app that also shows the driver's Vulkan version and extensions. A CI workflow builds it into an unsigned HAP.
+
+### Fixed
+- **Vulkan: `Texture::upload()` and `Buffer::upload()` don't wait for the GPU.** They submitted their copy and waited for it, and so for everything queued before it. A UI that uploads a changed label every frame did that while holding the frame lock, so a thread drawing something else couldn't start its next frame. In a city game with 7,000 houses on a Galaxy Tab S7 FE, the whole town went from 28 to 58 fps and the streets from 32 to 49 with textures alone.
+- **Vulkan: buffers, textures and views dropped while the GPU uses them are destroyed once it's done.** A buffer dropped right after its submit was freed under it (`Readback.ShortLivedFilledBuffersKeepTheirOwnContents` failed on Adreno).
+- **Vulkan: textures have no staging buffer of their own**: uploads share blocks of memory that are used again. Less memory, and far fewer allocations (drivers allow about 4,096).
+- Metal: private textures are uploaded without waiting. A thread that submits faster than the GPU works waits in `createCommandEncoder()` at 64 unfinished submits.
+- Direct3D 12: uploads don't wait at 128 MB in flight. A fence or a buffer dropped before its submit is done is kept until then. Several threads may wait at the same time.
+- WebGPU: uploads that aren't whole words are patched on the GPU; they read the buffer back first, and waited. Pipelines that are still compiling are waited for in `createCommandEncoder()`, not in `setPipeline()`.
+- Tests: `Blocking.*`, on every backend, and `FrameRing.TextureUpload*`.
+
+### Good to know
+- Memory for uploads on their way to the GPU has no limit now: a loader that uploads gigabytes at once should pace itself with a fence. `upload()` returns false when there is none left.
+- `Buffer::upload()` into CPU-visible memory happens at once, as before: earlier submits that haven't finished may see the new bytes.
+- Vulkan on Android: `CommandEncoder::copyExternalImageToTexture()` lets the GPU wait for the camera or decoder. It returns false for a frame that isn't ready on devices that can't do that (no sync file semaphores).
 
 ## [0.48.2] - 2026-12-28
 

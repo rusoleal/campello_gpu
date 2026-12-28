@@ -156,7 +156,7 @@ static WGPUAdapter requestAdapter() {
     WGPUAsyncResult result;
     wgpuInstanceRequestAdapter(instance, &options,
                                makeCallbackInfo<WGPURequestAdapterCallbackInfo>(&result));
-    waitForAsync(result);
+    waitForAsync(result, "Device::getAdapters");
 
     if (result.status != static_cast<int>(WGPURequestAdapterStatus_Success) || !result.handle) {
         fprintf(stderr, "[WebGPU] requestAdapter failed: %s\n", result.message.c_str());
@@ -189,7 +189,7 @@ static WGPUDevice requestDevice(WGPUAdapter adapter) {
     WGPUAsyncResult result;
     wgpuAdapterRequestDevice(adapter, &desc,
                              makeCallbackInfo<WGPURequestDeviceCallbackInfo>(&result));
-    waitForAsync(result);
+    waitForAsync(result, "Device::createDevice");
 
     if (result.status != static_cast<int>(WGPURequestDeviceStatus_Success) || !result.handle) {
         fprintf(stderr, "[WebGPU] requestDevice failed: %s\n", result.message.c_str());
@@ -262,10 +262,10 @@ static void pushValidationScope(WGPUDevice device) {
     wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 }
 
-static bool popValidationScope(WGPUDevice device, const char* what) {
+static bool popValidationScope(WGPUDevice device, const char* function, const char* what) {
     WGPUAsyncResult result;
     wgpuDevicePopErrorScope(device, makeCallbackInfo<WGPUPopErrorScopeCallbackInfo>(&result));
-    waitForAsync(result);
+    waitForAsync(result, function);
     if (result.status != static_cast<int>(WGPUPopErrorScopeStatus_Success)) {
         return true;  // scope couldn't be read (e.g. device lost); don't guess
     }
@@ -294,7 +294,10 @@ Device::Device(void* pd) {
 Device::~Device() {
     if (native != nullptr) {
         auto* deviceData = static_cast<WebGPUDeviceData*>(native);
+        // Undelivered results are given up; their callbacks may drop resources.
+        deviceData->events.cancel();
         deviceData->alive->store(false);
+        if (deviceData->patchPipeline) wgpuComputePipelineRelease(deviceData->patchPipeline);
         // Command buffers still in flight give their sets back later: the
         // closed pool destroys them then.
         if (deviceData->timestampPool) deviceData->timestampPool->close();
@@ -644,32 +647,18 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
     // 6 bytes) can be written and read in full. getLength() stays `size`.
     desc.size = (size + 3) & ~uint64_t(3);
     desc.usage = toWGPUBufferUsage(usage);
-    // WebGPU only allows MapWrite with CopySrc and MapRead with CopyDst. On
-    // the native backends the map usages also mean "keep it host-visible"
-    // on a buffer the GPU reads (e.g. a vertex buffer rewritten every
-    // frame); here such a buffer is written with queue writes instead, so
-    // drop the map usage rather than fail.
-    constexpr WGPUBufferUsage kMapUsages = WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite;
-    constexpr WGPUBufferUsage kCopyUsages = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-    if ((desc.usage & kMapUsages) && (desc.usage & ~(kMapUsages | kCopyUsages))) {
-        desc.usage &= ~kMapUsages;
-    }
+    // Nothing maps the buffer itself: mapping waits for the GPU, and until
+    // it's unmapped no submit may use the buffer. upload() is a queue write
+    // instead, and downloads map a copy.
+    desc.usage &= ~(WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite);
     // Buffer::upload() is a queue write (needs CopyDst) and download() a copy
     // (needs CopySrc), and the native backends can resolve queries into any
-    // buffer. Add those usages implicitly, within WebGPU's rule that MapRead
-    // may only be combined with CopyDst and MapWrite only with CopySrc.
-    if (desc.usage & WGPUBufferUsage_MapRead) {
-        desc.usage |= WGPUBufferUsage_CopyDst;
-    } else if (desc.usage & WGPUBufferUsage_MapWrite) {
-        desc.usage |= WGPUBufferUsage_CopySrc;
-    } else {
-        desc.usage |= WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc | WGPUBufferUsage_QueryResolve;
-    }
+    // buffer. Add those usages implicitly.
+    desc.usage |= WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc | WGPUBufferUsage_QueryResolve;
     // Vertex and index buffers are also storage buffers, so software ray
     // tracing can build acceleration structures from them and compute shaders
     // can read meshes (a path tracer's normals and texture coordinates), as
-    // on the native backends, where any buffer can be read. (Map usages were
-    // dropped from them above.)
+    // on the native backends, where any buffer can be read.
     if (desc.usage & (WGPUBufferUsage_Vertex | WGPUBufferUsage_Index)) {
         desc.usage |= WGPUBufferUsage_Storage;
     }
@@ -909,15 +898,16 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
     }
     // Compiled asynchronously: the browser compiles pipelines created this
     // way concurrently, off its GPU process's main thread, and nothing waits
-    // here. The handle is returned at once; RenderPassEncoder::setPipeline()
-    // waits for the pipeline if it isn't ready yet (resolveRenderPipeline()).
+    // here. The handle is returned at once; the next createCommandEncoder()
+    // waits for the pipeline if it isn't ready yet (waitForPendingPipelines()).
     // Creating one synchronously and awaiting its validation error scope
     // made every creation a round trip, compiled one at a time, with the
     // page blocked: campello_web_viewer's 121 startup pipelines took ~4 s.
     // A pipeline that fails to compile is reported (stderr) when first used,
     // and draws with it are skipped, instead of a null return.
-    if (deviceData->canvasTextureHeld) {
-        // Mid-frame (a canvas texture is held, nothing may yield): created
+    if (deviceData->canvasTextureHeld || deviceData->openEncoders > 0) {
+        // Mid-frame (a canvas texture is held, nothing may yield) or for
+        // commands already being recorded, which can't wait for it: created
         // synchronously, which doesn't wait; an error is reported when the
         // browser has checked it.
         wgpuDevicePushErrorScope(deviceData->device, WGPUErrorFilter_Validation);
@@ -990,7 +980,7 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
 
     pushValidationScope(deviceData->device);
     WGPUComputePipeline pipeline = wgpuDeviceCreateComputePipeline(deviceData->device, &desc);
-    bool valid = popValidationScope(deviceData->device, "createComputePipeline");
+    bool valid = popValidationScope(deviceData->device, "Device::createComputePipeline", "createComputePipeline");
     if (!pipeline) return nullptr;
     if (!valid) {
         wgpuComputePipelineRelease(pipeline);
@@ -1276,7 +1266,22 @@ std::shared_ptr<QuerySet> Device::createQuerySet(const QuerySetDescriptor& descr
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
+    return newCommandEncoder(true);
+}
+
+std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
+    return newCommandEncoder(false);
+}
+
+size_t Device::processEvents() {
+    return static_cast<WebGPUDeviceData*>(native)->events.process();
+}
+
+// The browser paces frames itself: this only waits for render pipelines
+// that are still compiling, so that recording never has to.
+std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     auto* deviceData = static_cast<WebGPUDeviceData*>(native);
+    if (!waitForPendingPipelines(deviceData, mayWait, "Device::createCommandEncoder")) return nullptr;
 
     WGPUCommandEncoderDescriptor desc{};
     WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(deviceData->device, &desc);
@@ -1285,6 +1290,7 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
     auto* handle = new CommandEncoderHandle();
     handle->encoder = encoder;
     handle->deviceData = deviceData;
+    ++deviceData->openEncoders;
     // GPU timing queries are created lazily by the first pass (see
     // CommandEncoder::beginRenderPass()/beginComputePass()).
 
@@ -1459,7 +1465,7 @@ std::shared_ptr<RayTracingPipeline> Device::createRayTracingPipeline(
     desc.compute.module = shader;
     desc.compute.entryPoint = toStringView("campello_rt_main");
     WGPUComputePipeline pipeline = shader ? wgpuDeviceCreateComputePipeline(deviceData->device, &desc) : nullptr;
-    const bool valid = popValidationScope(deviceData->device, "createRayTracingPipeline");
+    const bool valid = popValidationScope(deviceData->device, "Device::createRayTracingPipeline", "createRayTracingPipeline");
     if (shader) wgpuShaderModuleRelease(shader);
     if (layout) wgpuPipelineLayoutRelease(layout);
     if (!pipeline || !valid) {
@@ -1582,9 +1588,6 @@ static void startGpuTimingReadback(const std::shared_ptr<GpuTimingState>& timing
             t.reusable = false;  // device lost or aborted: don't hand these out again
         }
         t.done = true;
-        auto waiters = std::move(t.waiters);
-        t.waiters.clear();
-        for (auto& waiter : waiters) waiter(t.totalNs);
     });
     wgpuBufferMapAsync(timing->resources.readbackBuffer, WGPUMapMode_Read, 0,
                        static_cast<size_t>(timing->readbackSize),
@@ -1641,7 +1644,7 @@ void Device::waitForIdle() {
     WGPUAsyncResult result;
     wgpuQueueOnSubmittedWorkDone(deviceData->queue,
                                  makeCallbackInfo<WGPUQueueWorkDoneCallbackInfo>(&result));
-    waitForAsync(result);
+    waitForAsync(result, "Device::waitForIdle");
 }
 
 std::shared_ptr<Fence> Device::createFence() {
@@ -1757,7 +1760,7 @@ std::shared_ptr<TextureView> Device::getSwapchainTextureView() {
         configureSurface(deviceData, width, height);
     }
 
-    waitForPendingPipelines(deviceData);  // the last chance to yield in this frame
+    waitForPendingPipelines(deviceData, true, "Device::getSwapchainTextureView");  // the last chance to yield in this frame
     WGPUSurfaceTexture surfaceTexture{};
     wgpuSurfaceGetCurrentTexture(deviceData->surface, &surfaceTexture);
     if (!surfaceTexture.texture) return nullptr;

@@ -339,9 +339,9 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     }
 
-    // Fence + event
+    // Fences: submits, and uploads / downloads
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->fence));
-    data->fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->uploadFence));
 
     // Swapchain (optional — only when a window handle is provided)
     if (pd != nullptr) {
@@ -354,6 +354,7 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         scd.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.SampleDesc.Count = 1;
+        scd.Flags       = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
         IDXGISwapChain1* sc1 = nullptr;
         if (pdIsCoreWindow) {
@@ -379,6 +380,7 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
         if (sc1) {
             sc1->QueryInterface(IID_PPV_ARGS(&data->swapChain));
             sc1->Release();
+            if (data->swapChain) data->frameLatency.init(data->swapChain);
         }
         factory->Release();
 
@@ -525,7 +527,9 @@ Device::Device(void* pd) : native(pd) {
 Device::~Device() {
     if (!native) return;
     auto* d = static_cast<DeviceData*>(native);
-    d->waitForGpu();
+    d->waitForGpu("Device::~Device");
+    // Undelivered results are given up; their callbacks may drop resources.
+    d->events.cancel();
 
     // Retire the frame ring while the fence still exists: a retained command
     // buffer may hold the last reference to a Surface, whose destructor waits
@@ -535,7 +539,6 @@ Device::~Device() {
     d->collectReleases(/*everything=*/true);
     d->releaseUploads();
 
-    if (d->fenceEvent) CloseHandle(d->fenceEvent);
     if (d->fence)      d->fence->Release();
 
     for (UINT i = 0; i < DeviceData::kFrameCount; ++i)
@@ -1059,6 +1062,7 @@ static BufferHandle* createBufferHandle(DeviceData* d, uint64_t size, BufferUsag
     handle->reuseCapacity = capacity;
     handle->mapped     = kept.mapped;
     handle->deviceData = d;
+    if (isReadback) handle->lastCopy = std::make_shared<std::atomic<UINT64>>(0);
 
     // Persistently map CPU-accessible heaps (upload / readback); not for default-heap UAV
     if (!isUAV && !handle->mapped) {
@@ -1401,6 +1405,7 @@ std::shared_ptr<ShaderModule> Device::createShaderModule(const char *wgslSource)
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(
     const RenderPipelineDescriptor& descriptor) {
+    detail::WaitScope wait("Device::createRenderPipeline");  // for the shader compiler
 
     auto* d   = static_cast<DeviceData*>(native);
     auto* dev = d->device;
@@ -1577,6 +1582,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(
 
 std::shared_ptr<ComputePipeline> Device::createComputePipeline(
     const ComputePipelineDescriptor& descriptor) {
+    detail::WaitScope wait("Device::createComputePipeline");  // for the shader compiler
 
     auto* d   = static_cast<DeviceData*>(native);
     auto* dev = d->device;
@@ -2040,18 +2046,37 @@ std::shared_ptr<QuerySet> Device::createQuerySet(const QuerySetDescriptor& descr
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
+    return newCommandEncoder(true);
+}
+
+std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
+    return newCommandEncoder(false);
+}
+
+size_t Device::processEvents() {
+    auto* d = static_cast<DeviceData*>(native);
+    const size_t delivered = d->events.process();
+    d->collectReleases();
+    return delivered;
+}
+
+std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     auto* d   = static_cast<DeviceData*>(native);
     auto* dev = d->device;
 
     // Must run before anything below references renderTargets[frameIndex]
     // (the PRESENT->RENDER_TARGET barrier a few lines down) — see
     // DeviceData::ensureSwapchainSize()'s doc comment.
-    d->ensureSwapchainSize();
+    if (!d->ensureSwapchainSize(mayWait, "Device::createCommandEncoder")) return nullptr;
+    if (!mayWait && !d->isDone(d->genFenceValue[(d->currentFrameGen.load() + 1) % DeviceData::kFramesInFlight]))
+        return nullptr;
+    if (!d->frameLatency.claim(mayWait, "Device::createCommandEncoder")) return nullptr;
 
     // Frame-in-flight ring rotation — see DeviceData::beginFrameRing()'s
     // doc comment for the full design/correctness rationale. Must run
     // before any GPU work for the new frame is recorded.
-    UINT gen = d->beginFrameRing();
+    UINT gen = d->beginFrameRing(mayWait);
+    if (gen == DeviceData::kInvalidGen) return nullptr;
 
     // Reclaim this ring slot's D3D12 command allocator/list/query-heap/
     // readback-buffer for reuse (Reset() instead of Create()) rather than
@@ -2080,12 +2105,18 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
         // The GPU has finished this command buffer, so its timestamps are readable
         // without waiting. This is the time for the whole command list, which holds
         // all of a frame's passes, so it's what getPassPerformanceStats() reports.
-        if (const uint64_t gpuTimeNs = retiring->getGPUExecutionTime()) {
+        const uint64_t gpuTimeNs = retiring->getGPUExecutionTime();
+        if (gpuTimeNs) {
             d->renderPassTimeNs += gpuTimeNs;
             d->renderPassSampleCount++;
         }
 
         auto* cbh = static_cast<CommandBufferHandle*>(retiring->native);
+        {
+            std::lock_guard<std::mutex> lock(cbh->timing->mutex);
+            cbh->timing->ns    = gpuTimeNs;
+            cbh->timing->ready = true;
+        }
         alloc          = cbh->allocator;
         list           = cbh->cmdList;
         timestampHeap  = cbh->timestampQueryHeap;
@@ -2165,6 +2196,7 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
     h->timestampQueryHeap = timestampHeap;
     h->timestampReadbackBuffer = readbackBuffer;
     h->timestampFrequency = static_cast<double>(freq);
+    ++d->recordings;
     
     // Write start timestamp if query heap was created
     if (timestampHeap) {
@@ -2175,62 +2207,24 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
 }
 
 void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer) {
-    // encoder->finish() returns null if the encoder was already finished/
-    // invalid, or if ID3D12GraphicsCommandList::Close() failed — dereferencing
-    // that null here previously crashed with no indication of why; callers
-    // that don't check finish()'s result (every campello_renderer call site)
-    // now get a clean no-op instead.
-    if (!commandBuffer || !commandBuffer->native) return;
-    auto* h  = static_cast<CommandBufferHandle*>(commandBuffer->native);
-    auto* d  = h->deviceData;
-
-    ID3D12CommandList* lists[] = { h->cmdList };
-    d->queue->ExecuteCommandLists(1, lists);
-
-    if (d->swapChain) {
-        d->swapChain->Present(1, 0);
-        d->frameIndex = d->swapChain->GetCurrentBackBufferIndex();
-    }
-
-    // Surface presents (Surface::schedulePresent()), queued after this list.
-    if (!h->surfacePresents.empty()) presentSurfaces(h, d->fenceValue + 1);
-
-    // Signal (don't wait) — this frame's fence value is recorded against
-    // its ring slot; beginFrameRing() waits for it, and reclaims this
-    // generation's pending descriptor-heap slots, once this same slot comes
-    // back around (kFramesInFlight submits from now). See
-    // DeviceData::beginFrameRing()'s doc comment for the full design.
-    // genCommandBuffer keeps this CommandBuffer's D3D12 command
-    // list/allocator/staging resources alive until then — releasing them
-    // while the GPU may still be executing from them is undefined behavior.
-    ++d->fenceValue;
-    d->queue->Signal(d->fence, d->fenceValue);
-    UINT gen = d->currentFrameGen.load();
-    d->genFenceValue[gen]   = d->fenceValue;
-    d->genCommandBuffer[gen] = std::move(commandBuffer);
-
-#ifdef _DEBUG
-    // Best-effort: submit() no longer blocks until the GPU is done, so
-    // messages from THIS specific submission may not be ready yet — still
-    // drains whatever's accumulated from prior work (mirrors the other
-    // submit() overload below).
-    drainDebugMessages(d);
-#endif
-    d->commandsSubmitted++;
+    submit(std::move(commandBuffer), nullptr);
 }
 
 void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
                     std::shared_ptr<Fence> signalFence) {
-    // See the single-argument overload's identical check above for why.
+    // encoder->finish() returns null if the encoder was already finished/
+    // invalid, or if ID3D12GraphicsCommandList::Close() failed — dereferencing
+    // that null here previously crashed with no indication of why.
     if (!commandBuffer || !commandBuffer->native) return;
     auto* h  = static_cast<CommandBufferHandle*>(commandBuffer->native);
     auto* d  = h->deviceData;
 
     ID3D12CommandList* lists[] = { h->cmdList };
+    std::unique_lock<std::mutex> submitLock(d->submitMutex);
     d->queue->ExecuteCommandLists(1, lists);
 
     if (d->swapChain) {
-        d->swapChain->Present(1, 0);
+        d->frameLatency.presented(d->swapChain->Present(1, 0));
         d->frameIndex = d->swapChain->GetCurrentBackBufferIndex();
     }
 
@@ -2244,36 +2238,24 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         d->queue->Signal(fenceData->fence, fenceData->value);
     }
 
-    // Also signal the global device fence and record this ring slot's
-    // fence value/CommandBuffer — this overload used to skip this entirely,
-    // which broke the invariant CommandBuffer::~CommandBuffer()'s own doc
-    // comment documents as load-bearing ("this CommandBuffer is kept alive
-    // via DeviceData::genCommandBuffer[] until beginFrameRing() confirms its
-    // frame's fence has signaled ... which is what guarantees GPU work is
-    // complete by the time this destructor runs"). Every real caller in
-    // campello_renderer uses this two-argument overload exclusively (its own
-    // per-operation Fence is for the caller's own synchronous wait, e.g.
-    // buffer/texture uploads that call fence->wait() right after submit()),
-    // so genFenceValue[]/genCommandBuffer[] were never populated in practice:
-    // beginFrameRing()'s waitForFenceValue() then waited on a value that
-    // never advanced past 0 (trivially "already satisfied", i.e. no real
-    // wait at all), and — more importantly — commandBuffer here (the
-    // temporary shared_ptr<CommandBuffer> callers pass straight from
-    // encoder->finish()) dropped to a zero refcount and ran
-    // ~CommandBuffer() immediately after this function returns, Release()ing
-    // its ID3D12CommandAllocator/ID3D12GraphicsCommandList while the GPU
-    // could still be executing from them — confirmed via the D3D12 debug
-    // layer's "A command allocator ... is being reset before previous
-    // executions associated with the allocator have completed" warning, and
-    // a reproducible crash chasing from there into Device::submit()
-    // dereferencing a null CommandBuffer returned by a subsequent
-    // CommandEncoder::finish() whose ID3D12GraphicsCommandList::Close()
-    // failed on a corrupted list.
+    // Signal (don't wait) the device fence and record it against this ring
+    // slot, with or without a caller's fence: beginFrameRing() waits for it,
+    // and reclaims this generation's pending descriptor-heap slots, once the
+    // slot comes back around (kFramesInFlight submits from now). See its doc
+    // comment for the full design. genCommandBuffer keeps this
+    // CommandBuffer's D3D12 command list/allocator/staging resources alive
+    // until then — releasing them while the GPU may still be executing from
+    // them is undefined behavior.
     ++d->fenceValue;
     d->queue->Signal(d->fence, d->fenceValue);
+    h->serial = d->fenceValue;
+    for (auto& written : h->copiedInto) *written = h->serial;
+    if (h->recording) { h->recording = false; --d->recordings; }
     UINT gen = d->currentFrameGen.load();
     d->genFenceValue[gen]    = d->fenceValue;
-    d->genCommandBuffer[gen] = std::move(commandBuffer);
+    // Released after the lock: the previous one may drop resources.
+    std::shared_ptr<CommandBuffer> previous = std::exchange(d->genCommandBuffer[gen], std::move(commandBuffer));
+    submitLock.unlock();
 
 #ifdef _DEBUG
     // Best-effort: this overload doesn't block on waitForGpu(), so messages
@@ -2288,16 +2270,10 @@ std::shared_ptr<Fence> Device::createFence() {
     auto* d = static_cast<DeviceData*>(native);
     auto* fenceData = new DirectXFenceData();
     fenceData->device = d->device;
+    fenceData->deviceData = d;
 
     if (FAILED(d->device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
                                        IID_PPV_ARGS(&fenceData->fence)))) {
-        delete fenceData;
-        return nullptr;
-    }
-
-    fenceData->fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!fenceData->fenceEvent) {
-        fenceData->fence->Release();
         delete fenceData;
         return nullptr;
     }
@@ -2307,7 +2283,7 @@ std::shared_ptr<Fence> Device::createFence() {
 
 void Device::waitForIdle() {
     auto* d = static_cast<DeviceData*>(native);
-    d->waitForGpu();
+    d->waitForGpu("Device::waitForIdle");
 }
 
 void Device::scheduleNextPresent(void* /*nativeDrawable*/) {
@@ -2318,7 +2294,8 @@ std::shared_ptr<TextureView> Device::getSwapchainTextureView() {
     auto* d = static_cast<DeviceData*>(native);
     if (!d->swapChain || !d->rtvHeap) return nullptr;
 
-    d->ensureSwapchainSize();
+    // Now, not in createCommandEncoder(): the view is of one of the new buffers.
+    d->ensureSwapchainSize(/*mayWait=*/true, "Device::getSwapchainTextureView");
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvH = d->rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtvH.ptr += d->frameIndex * d->rtvDescSize;
@@ -2622,6 +2599,7 @@ std::shared_ptr<AccelerationStructure> Device::createCompactedAccelerationStruct
 std::shared_ptr<RayTracingPipeline> Device::createRayTracingPipeline(
     const RayTracingPipelineDescriptor& descriptor)
 {
+    detail::WaitScope wait("Device::createRayTracingPipeline");  // for the shader compiler
     auto* d = static_cast<DeviceData*>(native);
 
     ID3D12Device5* dev5 = nullptr;

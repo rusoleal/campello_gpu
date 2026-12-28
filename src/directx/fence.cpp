@@ -10,8 +10,13 @@ Fence::Fence(void *pd) : native(pd) {}
 Fence::~Fence() {
     if (native != nullptr) {
         auto *data = static_cast<DirectXFenceData *>(native);
-        if (data->fenceEvent) CloseHandle(data->fenceEvent);
-        if (data->fence) data->fence->Release();
+        if (data->fence) {
+            // The queue may still signal it.
+            if (data->deviceData && data->fence->GetCompletedValue() < data->value)
+                data->deviceData->deferRelease(data->fence);
+            else
+                data->fence->Release();
+        }
         delete data;
     }
 }
@@ -28,12 +33,20 @@ bool Fence::wait(uint64_t timeoutNs) {
     // needing a separate check.
     if (data->fence->GetCompletedValue() >= data->value) return true;
 
-    DWORD timeoutMs = (timeoutNs == UINT64_MAX)
-                          ? INFINITE
-                          : static_cast<DWORD>(timeoutNs / 1'000'000);
+    if (timeoutNs == 0) return false;
 
-    data->fence->SetEventOnCompletion(data->value, data->fenceEvent);
-    DWORD result = WaitForSingleObject(data->fenceEvent, timeoutMs);
+    detail::WaitScope wait("Fence::wait");
+    if (timeoutNs == UINT64_MAX) {
+        data->fence->SetEventOnCompletion(data->value, nullptr);  // null event: returns once it's signaled
+        return true;
+    }
+    // An event of its own: several threads may wait for one fence.
+    HANDLE event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return false;
+    const uint64_t ms = (timeoutNs + 999'999) / 1'000'000;
+    data->fence->SetEventOnCompletion(data->value, event);
+    const DWORD result = WaitForSingleObject(event, ms < INFINITE ? static_cast<DWORD>(ms) : INFINITE - 1);
+    CloseHandle(event);
     return (result == WAIT_OBJECT_0);
 }
 

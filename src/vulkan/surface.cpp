@@ -137,6 +137,8 @@ bool buildFrontBufferCopy(SurfaceData *s);
 bool buildSwapchainImpl(SurfaceData *s) {
     DeviceData *dd = s->deviceData;
     {
+        // The wait first, without gpu_mutex, so other threads can submit.
+        dd->transfers.waitForAll("Surface::acquireNextTexture");
         std::lock_guard<std::mutex> lock(dd->gpu_mutex);
         vkQueueWaitIdle(dd->graphicsQueue);
     }
@@ -404,6 +406,7 @@ bool buildSwapchain(SurfaceData *s) {
 
 SurfaceData::~SurfaceData() {
     if (deviceData) {
+        deviceData->transfers.waitForAll("Surface::~Surface");
         std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
         vkQueueWaitIdle(deviceData->graphicsQueue);
     }
@@ -586,14 +589,21 @@ std::shared_ptr<TextureView> Surface::acquireNextTexture() {
     if (s->acquired) return s->acquiredView;  // abandoned last frame: reuse it
 
     const uint32_t slot = s->nextSlot;
-    if (vkWaitForFences(s->device, 1, &s->slotFences[slot], VK_TRUE,
-                        DeviceData::kWaitTimeoutNs) != VK_SUCCESS) {
-        return nullptr;  // GPU too far behind: skip this frame
+    if (vkGetFenceStatus(s->device, s->slotFences[slot]) != VK_SUCCESS) {
+        detail::WaitScope wait("Surface::acquireNextTexture");
+        if (vkWaitForFences(s->device, 1, &s->slotFences[slot], VK_TRUE,
+                            DeviceData::kWaitTimeoutNs) != VK_SUCCESS) {
+            return nullptr;  // GPU too far behind: skip this frame
+        }
     }
 
     uint32_t image = 0;
-    VkResult r = vkAcquireNextImageKHR(s->device, s->swapchain, DeviceData::kWaitTimeoutNs,
-                                       s->acquireSemaphores[slot], VK_NULL_HANDLE, &image);
+    VkResult r;
+    {
+        detail::WaitScope wait("Surface::acquireNextTexture");
+        r = vkAcquireNextImageKHR(s->device, s->swapchain, DeviceData::kWaitTimeoutNs,
+                                  s->acquireSemaphores[slot], VK_NULL_HANDLE, &image);
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
         s->needsRecreate = true;
         return nullptr;

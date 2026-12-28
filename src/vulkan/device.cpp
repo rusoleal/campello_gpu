@@ -518,27 +518,15 @@ Device::~Device()
             g_wayland_device = nullptr;
 
         // Wait for all GPU work to finish before tearing down.
+        deviceData->transfers.waitForAll("Device::~Device");
         vkDeviceWaitIdle(deviceData->device);
 
-        // Release each ring slot's retained CommandBuffer now that
-        // vkDeviceWaitIdle above confirms the GPU is done with all of them.
+        // Undelivered results are given up (their callbacks may drop
+        // resources), then everything dropped before is destroyed.
+        deviceData->events.cancel();
         for (auto& cb : deviceData->genCommandBuffer)
             cb.reset();
-
-        // Same proof of GPU completion covers every ring slot's queued
-        // Texture/TextureView destroys too -- flush all of them now
-        // rather than leaking whatever a destructor deferred but never
-        // got a chance to have beginFrameRing() drain (e.g. a texture
-        // dropped in the app's final frames). See PendingTextureDestroy's
-        // doc comment in common.hpp.
-        for (auto& pending : deviceData->pendingTextureDestroys) {
-            for (auto& pd : pending) {
-                if (pd.view   != VK_NULL_HANDLE) vkDestroyImageView(deviceData->device, pd.view, nullptr);
-                if (pd.image  != VK_NULL_HANDLE) vkDestroyImage(deviceData->device, pd.image, nullptr);
-                if (pd.memory != VK_NULL_HANDLE) vkFreeMemory(deviceData->device, pd.memory, nullptr);
-            }
-            pending.clear();
-        }
+        deviceData->transfers.shutdown();
 
         for (auto sem : deviceData->renderFinishedSemaphores) {
             if (sem != VK_NULL_HANDLE)
@@ -778,6 +766,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
 #endif
 #ifdef __ANDROID__
     bool hasAhbImport = false, hasQueueFamilyForeign = false;
+    bool hasSemaphoreFd = false;
 #endif
     for (const auto &e : availableExtensions) {
         if (strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)   == 0) hasAS       = true;
@@ -797,6 +786,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
 #ifdef __ANDROID__
         if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) hasAhbImport = true;
         if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) hasQueueFamilyForeign = true;
+        if (strcmp(e.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0) hasSemaphoreFd = true;
 #endif
     }
     const bool rtSupported = hasAS && hasRTP && hasDHO;
@@ -995,6 +985,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     if (ahbImportSupported) {
         deviceExtensions.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
         if (hasQueueFamilyForeign) deviceExtensions.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        if (hasSemaphoreFd) deviceExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
 #endif
     // Only needed as an explicit extension pre-1.2; core afterwards. Shared between
@@ -1405,6 +1396,10 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->window                   = pd ? (ANativeWindow *)pd : nullptr;
     deviceData->ahbImportEnabled         = ahbImportSupported;
     deviceData->queueFamilyForeignEnabled = ahbImportSupported && hasQueueFamilyForeign;
+    if (ahbImportSupported && hasSemaphoreFd) {
+        deviceData->pfnImportSemaphoreFd =
+            (PFN_vkImportSemaphoreFdKHR)vkGetDeviceProcAddr(toReturn, "vkImportSemaphoreFdKHR");
+    }
 #endif
     deviceData->hasDynamicRendering      = hasDynRenderSupport;
     deviceData->sharedPresentEnabled     = sharedPresentSupported;
@@ -1430,6 +1425,9 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         g_wayland_device = deviceData;
     }
 #endif
+
+    deviceData->transfers.init(deviceData->device, deviceData->graphicsQueue, uploadCommandPool,
+                               deviceData->memoryProperties, &deviceData->gpu_mutex);
 
     return std::shared_ptr<Device>(new Device(deviceData));
 }
@@ -1460,11 +1458,6 @@ std::shared_ptr<Texture> Device::createTexture(
         uint64_t mipSize = (w * h * depth * samples * getPixelFormatSize(pixelFormat)) / 8;
         bufferSize += mipSize;
     }
-
-    // create buffer
-    // Texture::upload() maps this staging buffer directly, so keep it host-visible.
-    auto buffer = createBuffer(bufferSize,
-        static_cast<BufferUsage>((int)BufferUsage::copySrc | (int)BufferUsage::mapWrite));
 
     VkImageUsageFlags imageUsage = 0;
     if ((int)usageMode & (int)TextureUsage::copySrc)
@@ -1592,9 +1585,7 @@ std::shared_ptr<Texture> Device::createTexture(
     auto toReturn = new TextureHandle();
     toReturn->device         = deviceData->device;
     toReturn->physicalDevice = deviceData->physicalDevice;
-    toReturn->commandPool    = deviceData->uploadCommandPool;
-    toReturn->graphicsQueue  = deviceData->graphicsQueue;
-    toReturn->buffer         = buffer;
+    toReturn->uploadSize     = bufferSize;
     toReturn->image          = image;
     toReturn->imageMemory    = imageMemory;
     toReturn->defaultView    = defaultView;
@@ -1614,13 +1605,11 @@ std::shared_ptr<Texture> Device::createTexture(
     toReturn->vkFlags        = imageInfo.flags;
     toReturn->formatListed   = deviceData->imagelessFramebuffers;
     
-    // Get the buffer's allocated size for memory tracking
-    auto bufferHandle = (BufferHandle *)buffer->native;
-    toReturn->allocatedSize = bufferHandle->allocatedSize;
+    toReturn->allocatedSize = imgMemReqs.size;
 
     deviceData->textureCount++;
     
-    // Phase 2: Track texture memory (using buffer size as approximation)
+    // Phase 2: Track texture memory
     uint64_t newTextureBytes = deviceData->textureBytes.fetch_add(toReturn->allocatedSize) + toReturn->allocatedSize;
     
     // Update peak if needed
@@ -1821,9 +1810,6 @@ std::shared_ptr<Texture> Device::createTextureFromDmaBuf(const DmaBufTextureDesc
     auto toReturn = new TextureHandle();
     toReturn->device         = deviceData->device;
     toReturn->physicalDevice = deviceData->physicalDevice;
-    toReturn->commandPool    = deviceData->uploadCommandPool;
-    toReturn->graphicsQueue  = deviceData->graphicsQueue;
-    toReturn->buffer         = nullptr; // no CPU staging path -- see Texture::upload()'s guard
     toReturn->image          = image;
     toReturn->imageMemory    = imageMemory;
     toReturn->defaultView    = defaultView;
@@ -1924,6 +1910,13 @@ uint32_t findMemoryType(uint32_t typeFilter, VkPhysicalDeviceMemoryProperties &m
 
 std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
 {
+    VulkanBufferHandle *handle = createBufferHandle((DeviceData *)this->native, size, usage, /*counted=*/true);
+    return handle ? std::shared_ptr<Buffer>(new Buffer(handle)) : nullptr;
+}
+
+VulkanBufferHandle *systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uint64_t size,
+                                                                    BufferUsage usage, bool counted)
+{
 
     const bool needsHostVisible = ((int)usage & (int)BufferUsage::mapRead) ||
                                   ((int)usage & (int)BufferUsage::mapWrite);
@@ -1955,8 +1948,6 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
         vkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     }
     bufferInfo.usage = vkUsage;
-
-    auto deviceData = (DeviceData *)this->native;
 
     VkBuffer bufferHandle;
     if (vkCreateBuffer(deviceData->device, &bufferInfo, nullptr, &bufferHandle) != VK_SUCCESS)
@@ -2037,18 +2028,22 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
 
     const VkMemoryPropertyFlags allocatedFlags = memProperties.memoryTypes[memoryType].propertyFlags;
 
-    BufferHandle *toReturn = new BufferHandle();
+    VulkanBufferHandle *toReturn = new VulkanBufferHandle();
     toReturn->device         = deviceData->device;
     toReturn->buffer         = bufferHandle;
     toReturn->memory         = memoryHandle;
     toReturn->size           = size;
     toReturn->allocatedSize  = bufferRequirements.size;
     toReturn->deviceData     = deviceData;
-    toReturn->commandPool    = deviceData->uploadCommandPool;
-    toReturn->graphicsQueue  = deviceData->graphicsQueue;
     toReturn->isDeviceLocal  = (allocatedFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     toReturn->isHostVisible  = (allocatedFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const int onlyCopies = (int)BufferUsage::mapRead | (int)BufferUsage::copyDst | (int)BufferUsage::copySrc |
+                           (int)BufferUsage::queryResolve;
+    if (((int)usage & (int)BufferUsage::mapRead) && ((int)usage & ~onlyCopies) == 0) {
+        toReturn->lastCopy = std::make_shared<std::atomic<uint64_t>>(0);
+    }
 
+    if (!counted) return toReturn;
     deviceData->bufferCount++;
     
     // Phase 2: Track buffer memory
@@ -2068,7 +2063,7 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
         // Retry if another thread updated the peak
     }
     
-    return std::shared_ptr<Buffer>(new Buffer(toReturn));
+    return toReturn;
 }
 
 // Only Direct3D 12 keeps pipelines between runs (device.hpp).
@@ -2593,6 +2588,7 @@ struct Specialization {
 }  // namespace
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelineDescriptor &descriptor) {
+    detail::WaitScope wait("Device::createRenderPipeline");  // for the shader compiler
 
     auto deviceData = (DeviceData *)this->native;
 
@@ -2995,6 +2991,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
 }
 
 std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipelineDescriptor &descriptor) {
+    detail::WaitScope wait("Device::createComputePipeline");  // for the shader compiler
 
     auto deviceData = (DeviceData *)this->native;
 
@@ -3063,20 +3060,50 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
+    return newCommandEncoder(true);
+}
+
+std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
+    return newCommandEncoder(false);
+}
+
+size_t Device::processEvents() {
+    auto deviceData = (DeviceData *)this->native;
+    const size_t delivered = deviceData->events.process();
+    deviceData->transfers.collect();
+    return delivered;
+}
+
+std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
 
     auto deviceData = (DeviceData *)this->native;
 
     // One recording at a time per device (several raster threads, one per
     // window) — see DeviceData::acquireFrameLock(). Taken before the ring
     // rotates, since the ring itself is part of what it protects.
-    if (!deviceData->acquireFrameLock()) {
+    if (!deviceData->acquireFrameLock(mayWait)) {
         return nullptr;  // another thread held it for kWaitTimeoutNs: skip this frame
+    }
+    if (deviceData->swapchainOutOfDate) {
+        uint64_t last;
+        {
+            std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+            last = deviceData->transfers.lastSubmitted();
+        }
+        if (!mayWait && !deviceData->transfers.isDone(last)) {
+            deviceData->releaseFrameLock();
+            return nullptr;
+        }
+        deviceData->transfers.waitFor(last, "Device::createCommandEncoder");
+        std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+        deviceData->swapchainOutOfDate = false;
+        recreateSwapchain(deviceData);
     }
 
     // Frame-in-flight ring rotation — see DeviceData::beginFrameRing()'s
     // doc comment for the full design/correctness rationale. Must run
     // before any GPU work for the new frame is recorded.
-    uint32_t gen = deviceData->beginFrameRing();
+    uint32_t gen = deviceData->beginFrameRing(mayWait);
     if (gen == DeviceData::kInvalidGen) {
         deviceData->releaseFrameLock();
         // Timed out waiting for this ring slot's prior GPU work — see
@@ -3093,6 +3120,7 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
     info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     info.commandBufferCount = 1;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    deviceData->transfers.collect();
     {
         std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
         // This thread holds the frame lock (no one is recording) and
@@ -3109,6 +3137,7 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
             deviceData->releaseFrameLock();
             return nullptr;
         }
+        deviceData->transfers.beginRecording();
     }
 
     auto toReturn = new CommandEncoderHandle();
@@ -3456,7 +3485,7 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
 
         if (std::holds_alternative<BufferBinding>(entry.resource)) {
             const auto &bb     = std::get<BufferBinding>(entry.resource);
-            auto bufHandle     = (BufferHandle *)bb.buffer->native;
+            auto bufHandle     = (VulkanBufferHandle *)bb.buffer->native;
             bufferInfos[a].buffer = bufHandle->buffer;
             bufferInfos[a].offset = bb.offset;
             bufferInfos[a].range  = bb.size;
@@ -3714,125 +3743,7 @@ extern "C" void campello_gpu_wayland_resize(uint32_t w, uint32_t h)
 // stay alive until beginFrameRing() confirms this same slot's fence has
 // signaled, kFramesInFlight submits from now.
 void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer) {
-
-    auto deviceData = (DeviceData *)this->native;
-    auto cbHandle   = (CommandBufferHandle *)commandBuffer->native;
-    const uint32_t gen = cbHandle->frameGen;
-    // renderFinishedSemaphores is indexed by swapchain image, not frame-ring
-    // slot — see its doc comment in common.hpp.
-    VkSemaphore* renderFinished = cbHandle->hasSwapchain &&
-            cbHandle->currentImageIndex < deviceData->renderFinishedSemaphores.size()
-        ? &deviceData->renderFinishedSemaphores[cbHandle->currentImageIndex]
-        : nullptr;
-
-    // waitStage must outlive vkQueueSubmit; declared outside the if block to
-    // avoid a dangling pointer from pWaitDstStageMask.
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-    // Surface presents (Surface::schedulePresent()) — see SurfaceData's doc
-    // comment in surface_handle.hpp. Moved out of the handle so the surfaces'
-    // shared ownership ends with this function, after gpu_mutex is released
-    // (~SurfaceData takes gpu_mutex itself).
-    std::vector<SurfacePresent> surfacePresents = std::move(cbHandle->surfacePresents);
-    std::vector<VkSemaphore>          waitSemaphores;
-    std::vector<VkPipelineStageFlags> waitStages;
-    std::vector<VkSemaphore>          signalSemaphores;
-    if (renderFinished) {
-        waitSemaphores.push_back(deviceData->imageAvailableSemaphores[gen]);
-        waitStages.push_back(waitStage);
-        signalSemaphores.push_back(*renderFinished);
-    }
-    appendSurfaceSubmitSync(surfacePresents, waitSemaphores, waitStages, signalSemaphores);
-
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount   = 1;
-    submitInfo.pCommandBuffers      = &cbHandle->commandBuffer;
-    submitInfo.waitSemaphoreCount   = (uint32_t)waitSemaphores.size();
-    submitInfo.pWaitSemaphores      = waitSemaphores.data();
-    submitInfo.pWaitDstStageMask    = waitStages.data();
-    submitInfo.signalSemaphoreCount = (uint32_t)signalSemaphores.size();
-    submitInfo.pSignalSemaphores    = signalSemaphores.data();
-
-    {
-        std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
-        // Reset right before use, not in beginFrameRing() — see its comment
-        // for why resetting this fence earlier (before beginRenderPass()'s
-        // images-in-flight check had a chance to observe it still signaled)
-        // created a permanent self-deadlock whenever the swapchain image
-        // count is a multiple of kFramesInFlight.
-        vkResetFences(deviceData->device, 1, &deviceData->inFlightFences[gen]);
-        VkResult submitResult = vkQueueSubmit(deviceData->graphicsQueue, 1, &submitInfo,
-                                               deviceData->inFlightFences[gen]);
-        if (submitResult != VK_SUCCESS) {
-            reportSubmitFailure(submitResult);
-            completeSurfacePresents(deviceData->graphicsQueue, surfacePresents, false);
-            // Don't keep other windows waiting until the caller drops the
-            // command buffer (releasing never blocks, so fine under gpu_mutex).
-            if (cbHandle->holdsFrameLock) {
-                cbHandle->holdsFrameLock = false;
-                deviceData->releaseFrameLock();
-            }
-            return;
-        }
-        cbHandle->submitted = true;
-        completeSurfacePresents(deviceData->graphicsQueue, surfacePresents, true);
-
-        if (renderFinished) {
-            VkPresentInfoKHR presentInfo{};
-            presentInfo.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-            presentInfo.waitSemaphoreCount = 1;
-            presentInfo.pWaitSemaphores    = renderFinished;
-            presentInfo.swapchainCount     = 1;
-            presentInfo.pSwapchains        = &deviceData->swapchain;
-            presentInfo.pImageIndices      = &cbHandle->currentImageIndex;
-            VkResult result = vkQueuePresentKHR(deviceData->graphicsQueue, &presentInfo);
-            // VK_SUBOPTIMAL_KHR is advisory, not an error — the spec is
-            // explicit that the swapchain "can still be used to
-            // successfully present to the surface". Recreating on it
-            // unconditionally (as this used to) is only correct if the
-            // recreation actually converges on a swapchain that stops
-            // reporting SUBOPTIMAL; it does not here — this renderer
-            // deliberately never pre-rotates content, so it always
-            // requests preTransform=IDENTITY whenever the surface's
-            // supportedTransforms includes it (see recreateSwapchain()),
-            // regardless of the surface's actual currentTransform. On a
-            // physically-rotated display (e.g. a tablet in landscape
-            // whose currentTransform is ROTATE_90, confirmed via
-            // vkGetPhysicalDeviceSurfaceCapabilitiesKHR on a real Adreno
-            // device) that mismatch is permanent, not transient — every
-            // single present comes back SUBOPTIMAL forever, so
-            // recreating on it destroyed and rebuilt the entire
-            // swapchain (plus every swapchain image, via vkDeviceWaitIdle
-            // + fresh buffer allocations through the platform's Gralloc
-            // HAL) on literally every frame. Confirmed via a real
-            // Perfetto trace: this was costing ~25-30ms/frame — the
-            // dominant cost by far, dwarfing actual GPU execution time
-            // (~10ms) and CPU draw-list encoding (~10-20ms) combined —
-            // and explained an observed ~3x vsync-callback throttle
-            // (SurfaceFlinger backs off delivering vsync to an app whose
-            // buffer queue can't keep up). Compositing already correctly
-            // presents IDENTITY-transformed content on a rotated
-            // display (confirmed visually) — it's just not the
-            // *optimal* path GPU-side, which SUBOPTIMAL is telling us,
-            // not something that needs fixing every frame. Only
-            // VK_ERROR_OUT_OF_DATE_KHR is truly mandatory (the swapchain
-            // is no longer usable at all, e.g. after an actual resize).
-            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-                recreateSwapchain(deviceData);
-            }
-        }
-    }
-
-    // Keep this frame's resources alive until beginFrameRing() confirms the
-    // GPU is done with them (see this function's doc comment above).
-    const bool releaseFrameLock = cbHandle->holdsFrameLock;
-    cbHandle->holdsFrameLock = false;
-    deviceData->genCommandBuffer[gen] = std::move(commandBuffer);
-    deviceData->commandsSubmitted++;
-    // Recording for this frame is over: let the next window's raster
-    // thread encode (see DeviceData::acquireFrameLock()).
-    if (releaseFrameLock) deviceData->releaseFrameLock();
+    submit(std::move(commandBuffer), nullptr);
 }
 
 void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
@@ -3862,7 +3773,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    // Always also signal genCompleteSemaphores[gen] — chained below into a
+    // With a caller's fence, also signal genCompleteSemaphores[gen] — chained below into a
     // second, empty submission that signals inFlightFences[gen] once this
     // real submission's GPU work is done. That keeps beginFrameRing()'s own
     // bookkeeping accurate regardless of the caller supplying its own fence
@@ -3877,7 +3788,12 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     // allocated again, were rewritten while the GPU read them, and draws
     // sampled the wrong textures. DirectX 12's overload records its ring slot
     // the same way, for the same reason.
-    // Surface presents — see the no-fence overload above.
+    // Without one, the submission signals inFlightFences[gen] itself.
+    //
+    // Surface presents (Surface::schedulePresent()) — see SurfaceData's doc
+    // comment in surface_handle.hpp. Moved out of the handle so the surfaces'
+    // shared ownership ends with this function, after gpu_mutex is released
+    // (~SurfaceData takes gpu_mutex itself).
     std::vector<SurfacePresent> surfacePresents = std::move(cbHandle->surfacePresents);
     std::vector<VkSemaphore>          waitSemaphores;
     std::vector<VkPipelineStageFlags> waitStages;
@@ -3887,7 +3803,11 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         waitStages.push_back(waitStage);
         signalSemaphores.push_back(*renderFinished);
     }
-    signalSemaphores.push_back(deviceData->genCompleteSemaphores[gen]);
+    if (fenceData) signalSemaphores.push_back(deviceData->genCompleteSemaphores[gen]);
+    for (VkSemaphore s : cbHandle->waitSemaphores) {
+        waitSemaphores.push_back(s);
+        waitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
     appendSurfaceSubmitSync(surfacePresents, waitSemaphores, waitStages, signalSemaphores);
 
     VkSubmitInfo submitInfo{};
@@ -3900,9 +3820,13 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     submitInfo.signalSemaphoreCount = (uint32_t)signalSemaphores.size();
     submitInfo.pSignalSemaphores    = signalSemaphores.data();
 
-    VkFence submitFence = fenceData ? fenceData->fence : VK_NULL_HANDLE;
+    // Reset right before use, not in beginFrameRing(): see its comment.
+    const VkFence ringFence = deviceData->inFlightFences[gen];
+    const VkFence submitFence = fenceData ? fenceData->fence : ringFence;
     {
         std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+        deviceData->transfers.reusingFrame(ringFence);
+        vkResetFences(deviceData->device, 1, &ringFence);
         if (const VkResult submitResult = vkQueueSubmit(deviceData->graphicsQueue, 1, &submitInfo, submitFence);
             submitResult != VK_SUCCESS) {
             reportSubmitFailure(submitResult);
@@ -3911,11 +3835,14 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
             // command buffer (releasing never blocks, so fine under gpu_mutex).
             if (cbHandle->holdsFrameLock) {
                 cbHandle->holdsFrameLock = false;
+                deviceData->transfers.endRecording();
                 deviceData->releaseFrameLock();
             }
             return;
         }
-        cbHandle->submitted = true;
+        cbHandle->serial = deviceData->transfers.submittedFrame(ringFence);
+        for (auto &written : cbHandle->copiedInto) *written = cbHandle->serial;
+        if (cbHandle->holdsFrameLock) deviceData->transfers.endRecording();
         completeSurfacePresents(deviceData->graphicsQueue, surfacePresents, true);
 
         // Chained empty submission: becomes eligible to run only once
@@ -3923,14 +3850,13 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         // work's GPU execution completes), at which point it immediately
         // signals inFlightFences[gen] — see this function's earlier
         // comment block for why.
-        vkResetFences(deviceData->device, 1, &deviceData->inFlightFences[gen]);
         VkPipelineStageFlags genWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo genSubmitInfo{};
         genSubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         genSubmitInfo.waitSemaphoreCount = 1;
         genSubmitInfo.pWaitSemaphores    = &deviceData->genCompleteSemaphores[gen];
         genSubmitInfo.pWaitDstStageMask  = &genWaitStage;
-        vkQueueSubmit(deviceData->graphicsQueue, 1, &genSubmitInfo, deviceData->inFlightFences[gen]);
+        if (fenceData) vkQueueSubmit(deviceData->graphicsQueue, 1, &genSubmitInfo, ringFence);
 
         if (renderFinished) {
             VkPresentInfoKHR presentInfo{};
@@ -3973,13 +3899,14 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
             // not something that needs fixing every frame. Only
             // VK_ERROR_OUT_OF_DATE_KHR is truly mandatory (the swapchain
             // is no longer usable at all, e.g. after an actual resize).
+            // Rebuilding waits for the GPU: createCommandEncoder() does it.
             if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-                recreateSwapchain(deviceData);
+                deviceData->swapchainOutOfDate = true;
             }
         }
     }
     // NOTE: intentionally NOT calling vkQueueWaitIdle — caller waits on fence.
-    // Like the no-fence overload: this slot keeps the command buffer (and the
+    // This slot keeps the command buffer (and the
     // staging buffers and framebuffers it holds) until beginFrameRing() has
     // seen inFlightFences[gen], whether or not the caller keeps its fence.
     deviceData->genCommandBuffer[gen] = commandBuffer;
@@ -3995,6 +3922,7 @@ std::shared_ptr<Fence> Device::createFence() {
     auto *deviceData = (DeviceData *)this->native;
     auto *fenceData  = new VulkanFenceData();
     fenceData->device = deviceData->device;
+    fenceData->deviceData = deviceData;
 
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -4010,8 +3938,7 @@ std::shared_ptr<Fence> Device::createFence() {
 
 void Device::waitForIdle() {
     auto deviceData = (DeviceData *)this->native;
-    std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
-    vkQueueWaitIdle(deviceData->graphicsQueue);
+    deviceData->transfers.waitForAll("Device::waitForIdle");
 }
 
 void Device::scheduleNextPresent(void* /*nativeDrawable*/) {
@@ -4627,7 +4554,7 @@ Device::createBottomLevelAccelerationStructure(
 
     auto bufAddr = [d](const std::shared_ptr<Buffer> &buf, uint64_t offset) -> VkDeviceAddress {
         if (!buf) return 0;
-        auto *bh = (BufferHandle *)buf->native;
+        auto *bh = (VulkanBufferHandle *)buf->native;
         return getBufferDeviceAddr(d->device, bh->buffer) + offset;
     };
 
@@ -4837,6 +4764,7 @@ Device::createCompactedAccelerationStructure(std::shared_ptr<AccelerationStructu
 std::shared_ptr<RayTracingPipeline>
 Device::createRayTracingPipeline(const RayTracingPipelineDescriptor &descriptor)
 {
+    detail::WaitScope wait("Device::createRayTracingPipeline");  // for the shader compiler
     auto *d = (DeviceData *)native;
     if (!d->rayTracingEnabled) return nullptr;
 

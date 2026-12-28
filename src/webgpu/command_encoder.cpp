@@ -78,6 +78,7 @@ CommandEncoder::~CommandEncoder() {
     auto* handle = static_cast<CommandEncoderHandle*>(native);
     if (handle->encoder) {
         wgpuCommandEncoderRelease(handle->encoder);
+        --handle->deviceData->openEncoders;
     }
     // Finished without its sets (finish() hands them on), or dropped before
     // finish(): never submitted, so the GPU never used them.
@@ -614,6 +615,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
 
 std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     auto* handle = static_cast<CommandEncoderHandle*>(native);
+    if (!handle->encoder) return nullptr;  // already finished
 
     // Resolve the backend's pass timestamps into the readback buffer
     // (QueryResolve and MapRead can't share a buffer, hence the extra copy).
@@ -638,6 +640,9 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
 
     WGPUCommandBufferDescriptor desc{};
     WGPUCommandBuffer commandBuffer = wgpuCommandEncoderFinish(handle->encoder, &desc);
+    wgpuCommandEncoderRelease(handle->encoder);
+    handle->encoder = nullptr;
+    --handle->deviceData->openEncoders;
     if (!commandBuffer) return nullptr;
 
     auto* cbHandle = new CommandBufferHandle();
@@ -648,10 +653,6 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     if (handle->pushConstants && !handle->pushConstants->chunks.empty()) {
         cbHandle->pushConstants = std::move(handle->pushConstants);
     }
-    // Release the encoder since it's now finished
-    wgpuCommandEncoderRelease(handle->encoder);
-    handle->encoder = nullptr;
-
     return std::shared_ptr<CommandBuffer>(new CommandBuffer(cbHandle));
 }
 

@@ -4,6 +4,7 @@
 // Tests guard against unavailable device creation with GTEST_SKIP().
 
 #include <gtest/gtest.h>
+#include "process_events.hpp"
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 #endif
@@ -22,17 +23,6 @@
 #include <campello_gpu/validation_diagnostics.hpp>
 
 using namespace systems::leal::campello_gpu;
-
-// downloadAsync() calls back before returning on the native backends, but on
-// WebGPU the readback is genuinely asynchronous: yield to the browser
-// (ASYNCIFY) until the callback has run.
-static void waitForCallback(const bool& called) {
-#if defined(__EMSCRIPTEN__)
-    for (int i = 0; i < 5000 && !called; ++i) emscripten_sleep(1);
-#else
-    (void)called;
-#endif
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -368,7 +358,7 @@ TEST(Texture, AsyncDownloadRoundtrip) {
             callbackResult = success;
         });
 
-    waitForCallback(callbackOk);
+    processEventsUntil(*device, [&] { return callbackOk; });
     EXPECT_TRUE(callbackOk);
     EXPECT_TRUE(callbackResult);
     EXPECT_EQ(uploadData, downloadData);

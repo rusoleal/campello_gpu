@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 #include <set>
+#include "../common/event_queue.hpp"
+#include "../common/wait_scope.hpp"
 #include <campello_gpu/metrics.hpp>
 #include <campello_gpu/constants/feature.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
@@ -134,9 +136,11 @@ inline Info makeCallbackInfo(WGPUAsyncResult* r) {
 /**
  * Blocks (yielding to the browser event loop through ASYNCIFY) until `r`
  * completes. AllowSpontaneous callbacks fire from the event loop, so yielding
- * is all that is needed.
+ * is all that is needed. `function`: see detail::WaitScope.
  */
-inline void waitForAsync(const WGPUAsyncResult& r) {
+inline void waitForAsync(const WGPUAsyncResult& r, const char* function) {
+    if (r.done) return;
+    detail::WaitScope wait(function);
     while (!r.done) {
         emscripten_sleep(1);
     }
@@ -148,6 +152,25 @@ inline WGPUAsyncResult* newAsyncResult(std::function<void(WGPUAsyncResult&)> onD
     r->onDone = std::move(onDone);
     r->heapOwned = true;
     return r;
+}
+
+/** A buffer map started for a download: polled by processEvents(), or waited for. */
+struct PendingMap {
+    WGPUAsyncResult result;
+    bool ok() const { return result.status == static_cast<int>(WGPUMapAsyncStatus_Success); }
+};
+
+/** Starts mapping the first `size` bytes of `buffer` for reading. */
+inline std::shared_ptr<PendingMap> startMapRead(WGPUBuffer buffer, uint64_t size) {
+    auto map = std::make_shared<PendingMap>();
+    // The callback may come after everyone else let go of `map`.
+    auto* result = newAsyncResult([map](WGPUAsyncResult& r) {
+        map->result.status = r.status;
+        map->result.done = true;
+    });
+    wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, static_cast<size_t>(size),
+                       makeCallbackInfo<WGPUBufferMapCallbackInfo>(result));
+    return map;
 }
 
 struct MipmapGenResources {
@@ -234,8 +257,19 @@ struct WebGPUDeviceData {
     RayTracingState* rayTracing = nullptr;
     ExternalImageState* externalImage = nullptr;  // copyExternalImageToTexture(), lazily created
 
+    // Results waiting for Device::processEvents().
+    detail::EventQueue events;
+
+    // Command encoders not finished (or dropped) yet.
+    int openEncoders = 0;
+
+    // Patches unaligned uploads (Buffer::upload()), created on first use.
+    WGPUComputePipeline patchPipeline = nullptr;
+
     // Render pipelines still compiling (createRenderPipelineAsync), waited
-    // for before a canvas texture is taken (waitForPendingPipelines()).
+    // for before a command encoder is created or a canvas texture is taken
+    // (waitForPendingPipelines()), so recording never has to wait. While
+    // either is open, pipelines are created synchronously instead.
     std::vector<std::shared_ptr<PendingRenderPipeline>> pendingPipelines;
     // A canvas texture was taken in the current browser task: until the task
     // ends (the browser presents it) nothing may yield to the event loop, or
@@ -345,8 +379,7 @@ struct ShaderModuleHandle {
 };
 
 struct RenderPipelineHandle {
-    // Null while `pending` compiles (resolveRenderPipeline() waits for it),
-    // and when creation failed.
+    // Null while `pending` compiles, and when creation failed.
     WGPURenderPipeline pipeline = nullptr;
     std::shared_ptr<PendingRenderPipeline> pending;
     WGPUPipelineLayout layout = nullptr;
@@ -355,18 +388,13 @@ struct RenderPipelineHandle {
 };
 
 /**
- * The compiled pipeline of `h`, waiting (yielding through ASYNCIFY) while it
- * still compiles; null when its creation failed (reported once on stderr).
+ * The compiled pipeline of `h`; null when its creation failed (reported once
+ * on stderr). Never waits: createCommandEncoder() did.
  */
 inline WGPURenderPipeline resolveRenderPipeline(RenderPipelineHandle* h) {
     if (h->pending) {
         auto pending = h->pending;
-        if (!pending->done && h->deviceData && h->deviceData->canvasTextureHeld) {
-            return nullptr;  // can't wait now (see canvasTextureHeld): this frame skips its draws
-        }
-        while (!pending->done) {
-            emscripten_sleep(1);
-        }
+        if (!pending->done) return nullptr;
         h->pipeline = pending->pipeline;
         pending->pipeline = nullptr;  // owned by the handle now
         if (!h->pipeline) fprintf(stderr, "[WebGPU] createRenderPipeline failed: %s\n", pending->error.c_str());
@@ -395,16 +423,21 @@ inline void holdCanvasTexture(WebGPUDeviceData* d) {
 
 /**
  * Waits (yielding through ASYNCIFY) for the render pipelines still
- * compiling: called before a canvas texture is taken, so a frame never has
- * to wait for one while it holds that texture.
+ * compiling: called before a command encoder is created or a canvas texture
+ * is taken, so neither recording nor a frame holding that texture has to.
+ * False if it would have to wait and `mayWait` is false.
  */
-inline void waitForPendingPipelines(WebGPUDeviceData* d) {
-    for (auto& pending : d->pendingPipelines) {
-        while (!pending->done && !pending->abandoned) {
-            emscripten_sleep(1);
-        }
-    }
-    d->pendingPipelines.clear();
+inline bool waitForPendingPipelines(WebGPUDeviceData* d, bool mayWait, const char* function) {
+    auto compiling = [d] {
+        std::erase_if(d->pendingPipelines, [](const auto& p) { return p->done || p->abandoned; });
+        return !d->pendingPipelines.empty();
+    };
+    // None are left while a canvas texture is held, when nothing may yield.
+    if (!compiling() || d->canvasTextureHeld) return true;
+    if (!mayWait) return false;
+    detail::WaitScope wait(function);
+    while (compiling()) emscripten_sleep(1);
+    return true;
 }
 
 struct ComputePipelineHandle {
@@ -518,7 +551,6 @@ struct GpuTimingState {
     bool submitted = false;
     bool done = false;
     uint64_t totalNs = 0;
-    std::vector<std::function<void(uint64_t)>> waiters;
 
     // The last owner is the CommandBuffer or the map callback, whichever ends
     // later: by then the GPU is done with the queries (the readback resolved),
@@ -530,7 +562,7 @@ struct GpuTimingState {
 };
 
 struct CommandEncoderHandle {
-    WGPUCommandEncoder encoder = nullptr;
+    WGPUCommandEncoder encoder = nullptr;  // null once finished
     WebGPUDeviceData* deviceData = nullptr;
     // Backend-owned timestamp queries, taken from the device's pool on the
     // first timed pass and handed to the command buffer's GpuTimingState in

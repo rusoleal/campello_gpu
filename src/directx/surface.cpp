@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include <optional>
 #include <campello_gpu/surface.hpp>
 #include <campello_gpu/device.hpp>
 #include <campello_gpu/texture_view.hpp>
@@ -97,7 +98,7 @@ SurfaceData::~SurfaceData() {
     // The last frame presented here may still be executing (e.g. a window
     // closed right after a frame). Once the frame ring retires the command
     // buffer that presented it, this is a no-op.
-    if (deviceData) deviceData->waitForFenceValue(lastSubmitFence);
+    if (deviceData) deviceData->waitForFenceValue(lastSubmitFence, "Surface::~Surface");
     acquiredView.reset();
     releaseBuffers();
     if (rtvHeap)   rtvHeap->Release();
@@ -109,9 +110,11 @@ void systems::leal::campello_gpu::presentSurfaces(CommandBufferHandle *cb, UINT6
         if (!s || !s->swapChain) continue;
         std::lock_guard<std::mutex> lock(s->mutex);
         // Vsync'd, like the legacy swapchain. Present() is queued on the same
-        // queue, after the command list that rendered the image.
+        // queue, after the command list that rendered the image. It doesn't
+        // block: acquireNextTexture() did (FrameLatency).
         const HRESULT hr = s->swapChain->Present(1, 0);
         s->occluded        = (hr == DXGI_STATUS_OCCLUDED);
+        s->frameLatency.presented(hr);
         s->lastSubmitFence = submitFenceValue;
     }
 }
@@ -162,6 +165,7 @@ std::shared_ptr<Surface> Device::createSurface(void *pd, uint32_t width, uint32_
     scd.SampleDesc.Count = 1;
     scd.Scaling          = DXGI_SCALING_STRETCH;
     scd.AlphaMode        = DXGI_ALPHA_MODE_IGNORE;
+    scd.Flags            = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     IDXGISwapChain1 *sc1 = nullptr;
     // Fails (DXGI_ERROR_INVALID_CALL / E_ACCESSDENIED) if this HWND already
@@ -178,6 +182,7 @@ std::shared_ptr<Surface> Device::createSurface(void *pd, uint32_t width, uint32_
     hr = sc1->QueryInterface(IID_PPV_ARGS(&s->swapChain));
     sc1->Release();
     if (FAILED(hr)) return nullptr;
+    s->frameLatency.init(s->swapChain);
     s->width  = scd.Width;
     s->height = scd.Height;
 
@@ -200,11 +205,16 @@ std::shared_ptr<TextureView> Surface::acquireNextTexture() {
     return nullptr;
 #else
     SurfaceData *s = surfaceRef(native).get();
-    std::lock_guard<std::mutex> lock(s->mutex);
     if (!s->swapChain) return nullptr;
-    if (s->acquired) return s->acquiredView;  // abandoned last frame: reuse it
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (s->acquired) return s->acquiredView;  // abandoned last frame: reuse it
+        if (!windowExists(s->hwnd) || windowMinimised(s->hwnd)) return nullptr;
+    }
+    // Without the mutex: a submit() presenting this surface needs it.
+    s->frameLatency.claim(/*mayWait=*/true, "Surface::acquireNextTexture");
 
-    if (!windowExists(s->hwnd) || windowMinimised(s->hwnd)) return nullptr;
+    std::lock_guard<std::mutex> lock(s->mutex);
     UINT w = 0, h = 0;
     targetSize(s, w, h);
     if (w == 0 || h == 0) return nullptr;  // minimised / zero-sized: skip
@@ -212,10 +222,11 @@ std::shared_ptr<TextureView> Surface::acquireNextTexture() {
     if (w != s->width || h != s->height) {
         // ResizeBuffers needs every back buffer free of GPU work and of
         // references. Resizes are rare (window drags), so a full idle wait.
-        s->deviceData->waitForGpu();
+        s->deviceData->waitForGpu("Surface::acquireNextTexture");
         s->releaseBuffers();
         const HRESULT hr = s->swapChain->ResizeBuffers(SurfaceData::kBufferCount, w, h,
-                                                       kSurfaceFormat, 0);
+                                                       kSurfaceFormat,
+                                                       DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
         if (FAILED(hr)) {
             s->createBuffers();  // keep the old size
             return nullptr;
@@ -258,6 +269,7 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
 bool Surface::waitForNextFrame(uint32_t timeoutMs) {
     const std::shared_ptr<SurfaceData> s = surfaceRef(native);
     const ULONGLONG start = GetTickCount64();
+    std::optional<detail::WaitScope> wait;
     for (;;) {
         {
             // Not locked while sleeping: the rendering thread presents.
@@ -277,6 +289,7 @@ bool Surface::waitForNextFrame(uint32_t timeoutMs) {
             if (static_cast<INT>(presented - shown.PresentCount) < 2) return true;
         }
         if (GetTickCount64() - start >= timeoutMs) return false;
+        if (!wait) wait.emplace("Surface::waitForNextFrame");
         Sleep(1);
     }
 }

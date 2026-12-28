@@ -245,7 +245,7 @@ bool Device::copyExternalImageToTexture(const ExternalImage &source, std::shared
         wgpuQueueSubmit(d->queue, 1, &commands);
         WGPUAsyncResult result;
         wgpuQueueOnSubmittedWorkDone(d->queue, makeCallbackInfo<WGPUQueueWorkDoneCallbackInfo>(&result));
-        waitForAsync(result);
+        waitForAsync(result, "Device::copyExternalImageToTexture");
     }
     if (commands) wgpuCommandBufferRelease(commands);
     return ok && commands;

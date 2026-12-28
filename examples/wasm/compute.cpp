@@ -29,6 +29,7 @@
 #include <campello_gpu/descriptors/compute_pipeline_descriptor.hpp>
 #include <campello_gpu/constants/buffer_usage.hpp>
 
+#include <emscripten.h>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -174,5 +175,7 @@ int main() {
     // done, while the page stays responsive. (Buffer::download() is the
     // blocking alternative.)
     g_yBuffer->downloadAsync(0, kCount * sizeof(float), g_result.data(), onResult);
+    // Results arrive in processEvents(), called once a frame.
+    emscripten_set_main_loop([] { g_device->processEvents(); }, 0, false);
     return 0;
 }

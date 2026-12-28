@@ -93,6 +93,7 @@ namespace systems::leal::campello_gpu
         Surface(void *pd);
 
     public:
+        /** @brief **Blocking**: may wait for the GPU to finish the last frame. */
         ~Surface();
 
         Surface(const Surface &)            = delete;
@@ -113,6 +114,8 @@ namespace systems::leal::campello_gpu
          *
          * The returned view stays valid until the command buffer that presents
          * it has been submitted. Keep it no longer than that.
+         *
+         * **Blocking**: may wait for the display to free an image.
          */
         std::shared_ptr<TextureView> acquireNextTexture();
 
@@ -123,6 +126,8 @@ namespace systems::leal::campello_gpu
          * Call it after `CommandEncoder::finish()` and before
          * `Device::submit(commandBuffer)`. It does nothing (and returns
          * `false`) when no image is currently acquired.
+         *
+         * **Non-blocking.**
          *
          * @return `true` if a present was scheduled.
          */
@@ -141,6 +146,8 @@ namespace systems::leal::campello_gpu
          *
          * DirectX 12 only. Elsewhere it returns `true` at once.
          *
+         * **Blocking**: may wait for the display, up to `timeoutMs`.
+         *
          * @return `false` if `timeoutMs` passed first (a window that isn't
          *         shown may not report its frames): start the frame anyway.
          */
@@ -152,6 +159,8 @@ namespace systems::leal::campello_gpu
          * Call it when the window's backing size changes. Images acquired after
          * this call have the new size. A size of 0 in either dimension is
          * ignored.
+         *
+         * **Non-blocking.**
          */
         void resize(uint32_t width, uint32_t height);
 
@@ -179,12 +188,16 @@ namespace systems::leal::campello_gpu
          * swapchain. Vulkan on Android only (`VK_KHR_shared_presentable_image`,
          * shared demand-refresh mode). Where it is unsupported the request is
          * ignored and `isFrontBufferRendering()` stays false.
+         *
+         * **Non-blocking.**
          */
         void setFrontBufferRendering(bool enabled);
 
         /**
          * @brief Whether the current swapchain really is front-buffered
          *        (see `setFrontBufferRendering()`).
+         *
+         * **Non-blocking.**
          */
         bool isFrontBufferRendering() const noexcept;
 
@@ -192,12 +205,16 @@ namespace systems::leal::campello_gpu
          * @brief Whether this surface reports when frames reach the display
          *        (`getPastPresentTimings()`): Metal, and Vulkan with
          *        `VK_GOOGLE_display_timing` (Android).
+         *
+         * **Non-blocking.**
          */
         bool supportsPresentTiming() const noexcept;
 
         /**
          * @brief Tags the next `schedulePresent()` with `id` (non-zero), to
          *        find its display time later in `getPastPresentTimings()`.
+         *
+         * **Non-blocking.**
          */
         void setNextPresentId(uint32_t id);
 
@@ -209,6 +226,8 @@ namespace systems::leal::campello_gpu
          *        the next present only.
          *
          * Metal only (`presentDrawable:atTime:`); ignored elsewhere for now.
+         *
+         * **Non-blocking.**
          */
         void setNextPresentTime(uint64_t steadyNs);
 
@@ -216,13 +235,15 @@ namespace systems::leal::campello_gpu
          * @brief Display times of tagged presents that have reached the
          *        display since the last call, oldest first. Call it on the
          *        thread that presents this surface. Empty when unsupported.
+         *
+         * **Non-blocking.**
          */
         std::vector<PresentTiming> getPastPresentTimings();
 
-        /** @brief Current swapchain image width in physical pixels. */
+        /** @brief Current swapchain image width in physical pixels. **Non-blocking.** */
         uint32_t getWidth() const noexcept;
 
-        /** @brief Current swapchain image height in physical pixels. */
+        /** @brief Current swapchain image height in physical pixels. **Non-blocking.** */
         uint32_t getHeight() const noexcept;
 
         /**
@@ -231,6 +252,8 @@ namespace systems::leal::campello_gpu
          * Use it for render pipelines and offscreen textures that must be
          * render-pass compatible with this surface (see
          * `Device::getSwapchainPixelFormat()` for why that matters).
+         *
+         * **Non-blocking.**
          */
         PixelFormat getPixelFormat() const noexcept;
     };

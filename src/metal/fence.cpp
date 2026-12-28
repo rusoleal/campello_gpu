@@ -17,6 +17,8 @@ bool Fence::wait(uint64_t timeoutNs) {
 
     if (data->signaled.load(std::memory_order_acquire)) return true;
 
+    if (timeoutNs == 0) return false;
+    detail::WaitScope wait("Fence::wait");
     std::unique_lock<std::mutex> lock(data->mutex);
     if (timeoutNs == UINT64_MAX) {
         data->cv.wait(lock, [data]() {

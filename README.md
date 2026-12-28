@@ -189,8 +189,8 @@ Notes for the web backend:
 - Shaders are **WGSL** (`createShaderModule(const char*)`); the byte-buffer overload also takes
   WGSL text. SPIR-V, MSL and DXIL aren't accepted by browsers.
 - Device creation, `Buffer::download()`, `Texture::download()`, `waitForIdle()` and
-  `getGPUExecutionTime()` block by yielding to the browser (ASYNCIFY). The `...Async()` variants
-  don't block.
+  the other blocking calls (see [Blocking and non-blocking calls](#blocking-and-non-blocking-calls))
+  wait by yielding to the browser (ASYNCIFY).
 - Ray tracing is emulated in compute shaders (`RayTracingTier::software`): acceleration
   structures, WGSL inline ray queries and ray tracing pipelines (recursion depth up to 4); see
   Ray Tracing below.
@@ -281,6 +281,38 @@ computePass->end();
 auto commandBuffer = encoder->finish();
 device->submit(commandBuffer);
 ```
+
+### Blocking and non-blocking calls
+
+Every function is one or the other, and the same on every backend. The header comments say which.
+
+| Blocking: may wait | For |
+|---|---|
+| `Device::createDevice()`, `createDefaultDevice()`, `getAdapters()` | the driver or the browser |
+| `Device::createRenderPipeline()`, `createComputePipeline()`, `createRayTracingPipeline()`, `createTemporalUpscaler()` | the shader compiler: call them at load time |
+| `Device::createCommandEncoder()` | the GPU, when too many submits are still running |
+| `Device::createSurface()`, `Surface::acquireNextTexture()`, `Surface::waitForNextFrame()`, `Device::getSwapchainTextureView()`, `beginRenderPass()` on the device's own window | the display |
+| `Buffer::download()`, `Texture::download()`, `Device::copyExternalImageToTexture()`, `Fence::wait()`, `Device::waitForIdle()`, destroying a `Device` or a `Surface` | the GPU |
+
+**Everything else is non-blocking**, including `submit()`, `upload()`, `createBuffer()`, `createTexture()` and dropping any resource while the GPU uses it. Where a blocking call doesn't fit, use:
+
+| Instead of | Use |
+|---|---|
+| `Buffer::download()`, `Texture::download()` | `downloadAsync()` |
+| `Fence::wait()` | `Fence::isSignaled()` |
+| `Device::createCommandEncoder()` | `tryCreateCommandEncoder()`: `nullptr` instead of waiting |
+| `Device::copyExternalImageToTexture()` | `CommandEncoder::copyExternalImageToTexture()` |
+
+Results of the `...Async()` functions arrive in `Device::processEvents()`, on the thread that calls it, and nowhere else. **Without it the callbacks never run.** Call it once a frame:
+
+```cpp
+buffer->downloadAsync(0, size, data, [](bool ok) { /* ... */ });
+
+// each frame
+device->processEvents();
+```
+
+Debug builds of the library print a line when a call waits longer than 2 ms, with its name (at most one per second and function). `setSlowWaitReport()` changes the limit, turns it on in release builds, or calls your function instead; `blockingWaitCount()` counts the waits of the calling thread, for tests (`campello_gpu/wait_diagnostics.hpp`).
 
 ### Ray Tracing
 
@@ -490,6 +522,8 @@ std::vector<uint8_t> data(textureSize);
 readbackBuffer->download(0, textureSize, data.data());
 ```
 
+`download()` waits for the GPU; `downloadAsync()` takes a callback instead (see [Blocking and non-blocking calls](#blocking-and-non-blocking-calls)).
+
 Or use the convenience method for synchronous texture readback:
 
 ```cpp
@@ -535,9 +569,11 @@ auto encoder = device->createCommandEncoder();
 auto cmdBuffer = encoder->finish();
 device->submit(cmdBuffer);
 
-// Get actual GPU execution time (nanoseconds)
-uint64_t gpuTimeNs = cmdBuffer->getGPUExecutionTime();
-std::cout << "GPU time: " << (gpuTimeNs / 1e6) << " ms\n";
+// Get actual GPU execution time (nanoseconds), once the GPU is done
+cmdBuffer->getGPUExecutionTimeAsync([](uint64_t gpuTimeNs) {
+    std::cout << "GPU time: " << (gpuTimeNs / 1e6) << " ms\n";
+});
+device->processEvents();  // each frame: calls back when it's known
 
 // Accumulated pass performance stats
 PassPerformanceStats perf = device->getPassPerformanceStats();

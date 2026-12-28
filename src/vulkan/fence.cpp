@@ -9,7 +9,14 @@ Fence::~Fence() {
     if (native != nullptr) {
         auto *data = static_cast<VulkanFenceData *>(native);
         if (data->fence != VK_NULL_HANDLE && data->device != VK_NULL_HANDLE) {
-            vkDestroyFence(data->device, data->fence, nullptr);
+            if (data->deviceData && vkGetFenceStatus(data->device, data->fence) == VK_NOT_READY) {
+                // The GPU will still signal it.
+                Transfers::Dropped dropped;
+                dropped.fence = data->fence;
+                data->deviceData->transfers.drop(dropped);
+            } else {
+                vkDestroyFence(data->device, data->fence, nullptr);
+            }
         }
         delete data;
     }
@@ -19,7 +26,11 @@ bool Fence::wait(uint64_t timeoutNs) {
     if (native == nullptr) return true;
     auto *data = static_cast<VulkanFenceData *>(native);
 
-    VkResult result = vkWaitForFences(data->device, 1, &data->fence, VK_TRUE, timeoutNs);
+    VkResult result = vkGetFenceStatus(data->device, data->fence);
+    if (result == VK_NOT_READY && timeoutNs > 0) {
+        detail::WaitScope wait("Fence::wait");
+        result = vkWaitForFences(data->device, 1, &data->fence, VK_TRUE, timeoutNs);
+    }
     // A lost device will never make further progress on this fence, so further
     // waiting can't help -- treat it the same as a normal signal (wait()
     // returning true does not imply success; see didFail()'s doc comment).

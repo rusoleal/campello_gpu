@@ -19,29 +19,21 @@ CommandBuffer::~CommandBuffer() {
 
 // GPU time spans the first timed pass's begin to the last timed pass's end
 // (see GpuTimingState in common.hpp). Timing needs the "timestamp-query"
-// feature and is only available after Device::submit(); otherwise returns 0.
+// feature and is only available once the GPU is done; otherwise returns 0.
 uint64_t CommandBuffer::getGPUExecutionTime() {
     auto* handle = static_cast<CommandBufferHandle*>(native);
     auto timing = handle->timing;
-    if (!timing || !timing->submitted) return 0;
-
-    // The readback was started by submit(); yield until it resolves.
-    while (!timing->done) {
-        emscripten_sleep(1);
-    }
-    return timing->totalNs;
+    // submit() started the readback.
+    return timing && timing->done ? timing->totalNs : 0;
 }
 
 void CommandBuffer::getGPUExecutionTimeAsync(std::function<void(uint64_t)> callback) {
     auto* handle = static_cast<CommandBufferHandle*>(native);
     auto timing = handle->timing;
-    if (!timing || !timing->submitted) {
-        callback(0);
-        return;
-    }
-    if (timing->done) {
-        callback(timing->totalNs);
-        return;
-    }
-    timing->waiters.push_back(std::move(callback));
+    if (!callback) return;
+    if (timing && !timing->submitted) timing = nullptr;
+    handle->deviceData->events.add([timing] { return !timing || timing->done; },
+                                   [timing, callback = std::move(callback)](bool ok) {
+                                       callback(ok && timing ? timing->totalNs : 0);
+                                   });
 }

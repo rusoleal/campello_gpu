@@ -291,8 +291,8 @@ bool Device::copyExternalImageToTexture(const ExternalImage &source, std::shared
         if (!encodeCopy(commandBuffer, source, static_cast<MetalTextureHandle *>(target->native), options)) {
             return false;
         }
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
+        d->commit(reinterpret_cast<MTL::CommandBuffer *>((__bridge void *)commandBuffer));
+        waitUntilFinished(reinterpret_cast<MTL::CommandBuffer *>((__bridge void *)commandBuffer), "Device::copyExternalImageToTexture");
         if (commandBuffer.status != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "[Metal] copyExternalImageToTexture: command buffer failed: %s\n",
                     commandBuffer.error ? commandBuffer.error.localizedDescription.UTF8String : "?");

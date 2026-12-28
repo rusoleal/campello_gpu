@@ -66,6 +66,11 @@ static void recordCompactedSize(VkCommandBuffer cmd, AccelerationStructureHandle
     as->compactedSizeRecorded = true;
 }
 
+// The commands write `buffer` with a copy (see VulkanBufferHandle::lastCopy).
+static void noteCopyInto(CommandEncoderHandle *encoder, const VulkanBufferHandle *buffer) {
+    if (buffer->lastCopy) encoder->copiedInto.push_back(buffer->lastCopy);
+}
+
 CommandEncoder::CommandEncoder(void *pd) {
     this->native = pd;
 
@@ -110,8 +115,13 @@ CommandEncoder::~CommandEncoder() {
     // Never finished: give up the recording slot (see DeviceData::acquireFrameLock()).
     if (data->holdsFrameLock && data->deviceData) {
         data->holdsFrameLock = false;
+        {
+            std::lock_guard<std::mutex> lock(data->deviceData->gpu_mutex);
+            data->deviceData->transfers.endRecording();
+        }
         data->deviceData->releaseFrameLock();
     }
+    for (VkSemaphore s : data->waitSemaphores) vkDestroySemaphore(data->device, s, nullptr);
     // Clean up query pool if it wasn't transferred to CommandBuffer
     if (data->timestampQueryPool != VK_NULL_HANDLE) {
         vkDestroyQueryPool(data->device, data->timestampQueryPool, nullptr);
@@ -202,14 +212,13 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                 // "skip this frame", same as a beginFrameRing() timeout.
                 uint32_t imageIndex = 0;
 
+                detail::WaitScope wait("CommandEncoder::beginRenderPass");
                 VkResult acquireResult = vkAcquireNextImageKHR(
                     data->device, data->swapchain, DeviceData::kWaitTimeoutNs,
                     data->imageAvailableSemaphore, VK_NULL_HANDLE, &imageIndex);
 
                 if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
-                    if (data->deviceData) {
-                        recreateSwapchain(data->deviceData);
-                    }
+                    if (data->deviceData) data->deviceData->swapchainOutOfDate = true;
                     return nullptr;
                 }
                 if (acquireResult != VK_SUCCESS && acquireResult != VK_SUBOPTIMAL_KHR) {
@@ -910,7 +919,8 @@ std::shared_ptr<ComputePassEncoder> CommandEncoder::beginComputePass() {
 void CommandEncoder::clearBuffer(std::shared_ptr<Buffer> buffer,
                                   uint64_t offset, uint64_t size) {
     auto data      = (CommandEncoderHandle *)this->native;
-    auto bufHandle = (BufferHandle *)buffer->native;
+    auto bufHandle = (VulkanBufferHandle *)buffer->native;
+    noteCopyInto(data, bufHandle);
     vkCmdFillBuffer(data->commandBuffer, bufHandle->buffer, offset, size, 0);
 }
 
@@ -920,8 +930,8 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
                                          uint64_t destinationOffset,
                                          uint64_t size) {
     auto data   = (CommandEncoderHandle *)this->native;
-    auto src    = (BufferHandle *)source->native;
-    auto dst    = (BufferHandle *)destination->native;
+    auto src    = (VulkanBufferHandle *)source->native;
+    auto dst    = (VulkanBufferHandle *)destination->native;
     // Earlier copies in this command buffer must land before this one reads
     // or overwrites what they wrote (a copy into a buffer, then out of it).
     // Metal and WebGPU order the commands of an encoder; Vulkan doesn't, and
@@ -934,6 +944,7 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &barrier, 0, nullptr, 0, nullptr);
+    noteCopyInto(data, dst);
     VkBufferCopy region{ sourceOffset, destinationOffset, size };
     vkCmdCopyBuffer(data->commandBuffer, src->buffer, dst->buffer, 1, &region);
 }
@@ -981,7 +992,7 @@ void CommandEncoder::copyBufferToTexture(
 {
     if (!source || !destination) return;
     auto data = (CommandEncoderHandle *)this->native;
-    auto bufH = (BufferHandle *)source->native;
+    auto bufH = (VulkanBufferHandle *)source->native;
     auto texH = (TextureHandle *)destination->native;
 
     // Transition destination to TRANSFER_DST_OPTIMAL. oldLayout is always
@@ -1058,7 +1069,7 @@ void CommandEncoder::copyBufferToTextureRegion(
 {
     if (!source || !destination || width == 0 || height == 0 || bytesPerRow == 0) return;
     auto data = (CommandEncoderHandle *)this->native;
-    auto bufH = (BufferHandle *)source->native;
+    auto bufH = (VulkanBufferHandle *)source->native;
     auto texH = (TextureHandle *)destination->native;
 
     // Unlike copyBufferToTexture, the rest of the texture must survive: the
@@ -1115,7 +1126,7 @@ void CommandEncoder::copyTextureToBuffer(
     if (!source || !destination) return;
     auto data = (CommandEncoderHandle *)this->native;
     auto texH = (TextureHandle *)source->native;
-    auto bufH = (BufferHandle *)destination->native;
+    auto bufH = (VulkanBufferHandle *)destination->native;
 
     // Transition source image to TRANSFER_SRC_OPTIMAL.
     VkImageMemoryBarrier barrier{};
@@ -1150,6 +1161,7 @@ void CommandEncoder::copyTextureToBuffer(
     region.imageOffset                     = { 0, 0, 0 };
     region.imageExtent                     = { mipWidth, mipHeight, 1 };
 
+    noteCopyInto(data, bufH);
     vkCmdCopyImageToBuffer(data->commandBuffer,
                            texH->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            bufH->buffer, 1, &region);
@@ -1375,6 +1387,16 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
         vkCmdWriteTimestamp(data->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, data->timestampQueryPool, 1);
     }
 
+    if (!data->copiedInto.empty()) {
+        // For Buffer::download(): the copies become visible to the CPU.
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(data->commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
+
     VkResult endResult = vkEndCommandBuffer(data->commandBuffer);
     if (endResult != VK_SUCCESS) {
         return nullptr;
@@ -1405,14 +1427,16 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     cbHandle->transientRenderPasses   = std::move(data->transientRenderPasses);
     cbHandle->transientFramebuffers   = std::move(data->transientFramebuffers);
     cbHandle->retainedUntilComplete   = std::move(data->retainedUntilComplete);
+    cbHandle->copiedInto              = std::move(data->copiedInto);
+    cbHandle->waitSemaphores          = std::move(data->waitSemaphores);
+    data->waitSemaphores.clear();
     
     // Transfer timing data
     if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        cbHandle->queryPool = data->timestampQueryPool;
+        cbHandle->timing = std::make_shared<TimingPool>(data->device, data->timestampQueryPool);
         cbHandle->timestampPeriod = data->timestampPeriod;
         cbHandle->queryStartIndex = 0;
         cbHandle->queryEndIndex = 1;
-        cbHandle->hasTimingData = true;
         // Null out the encoder's reference so it doesn't get destroyed
         data->timestampQueryPool = VK_NULL_HANDLE;
     }
@@ -1426,7 +1450,8 @@ void CommandEncoder::resolveQuerySet(std::shared_ptr<QuerySet> querySet,
                                       uint64_t destinationOffset) {
     auto data     = (CommandEncoderHandle *)this->native;
     auto qs       = (QuerySetHandle *)querySet->native;
-    auto dst      = (BufferHandle *)destination->native;
+    auto dst      = (VulkanBufferHandle *)destination->native;
+    noteCopyInto(data, dst);
     vkCmdCopyQueryPoolResults(data->commandBuffer,
                               qs->queryPool,
                               firstQuery, queryCount,
@@ -1544,7 +1569,7 @@ void CommandEncoder::buildAccelerationStructure(
     if (!pfnCmdBuildAccelerationStructuresKHR) return;
     auto *data   = (CommandEncoderHandle *)this->native;
     auto *asH    = (AccelerationStructureHandle *)dst->native;
-    auto *scrH   = (BufferHandle *)scratchBuffer->native;
+    auto *scrH   = (VulkanBufferHandle *)scratchBuffer->native;
 
     std::vector<VkAccelerationStructureGeometryKHR> geometries;
     std::vector<uint32_t> primCounts;
@@ -1563,17 +1588,17 @@ void CommandEncoder::buildAccelerationStructure(
             tri.maxVertex    = g.vertexCount > 0 ? g.vertexCount - 1 : 0;
             tri.indexType    = VK_INDEX_TYPE_NONE_KHR;
             if (g.vertexBuffer) {
-                auto *vh = (BufferHandle *)g.vertexBuffer->native;
+                auto *vh = (VulkanBufferHandle *)g.vertexBuffer->native;
                 tri.vertexData.deviceAddress = bufAddr(data->device, vh->buffer) + g.vertexOffset;
             }
             if (g.indexBuffer) {
-                auto *ih = (BufferHandle *)g.indexBuffer->native;
+                auto *ih = (VulkanBufferHandle *)g.indexBuffer->native;
                 tri.indexType = (g.indexFormat == IndexFormat::uint16)
                                 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                 tri.indexData.deviceAddress = bufAddr(data->device, ih->buffer);
             }
             if (g.transformBuffer) {
-                auto *th = (BufferHandle *)g.transformBuffer->native;
+                auto *th = (VulkanBufferHandle *)g.transformBuffer->native;
                 tri.transformData.deviceAddress = bufAddr(data->device, th->buffer) + g.transformOffset;
             }
             primCounts.push_back(g.indexBuffer ? g.indexCount / 3 : g.vertexCount / 3);
@@ -1583,7 +1608,7 @@ void CommandEncoder::buildAccelerationStructure(
             aabb.sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
             aabb.stride = g.aabbStride;
             if (g.aabbBuffer) {
-                auto *ab = (BufferHandle *)g.aabbBuffer->native;
+                auto *ab = (VulkanBufferHandle *)g.aabbBuffer->native;
                 aabb.data.deviceAddress = bufAddr(data->device, ab->buffer) + g.aabbOffset;
             }
             primCounts.push_back(g.aabbCount);
@@ -1629,7 +1654,7 @@ void CommandEncoder::buildAccelerationStructure(
     if (!pfnCmdBuildAccelerationStructuresKHR) return;
     auto *data = (CommandEncoderHandle *)this->native;
     auto *asH  = (AccelerationStructureHandle *)dst->native;
-    auto *scrH = (BufferHandle *)scratchBuffer->native;
+    auto *scrH = (VulkanBufferHandle *)scratchBuffer->native;
 
     // Build VkAccelerationStructureInstanceKHR array from descriptor.
     struct VkInstance {
@@ -1763,7 +1788,7 @@ void CommandEncoder::updateAccelerationStructure(
     auto *data = (CommandEncoderHandle *)this->native;
     auto *srcH = (AccelerationStructureHandle *)src->native;
     auto *dstH = (AccelerationStructureHandle *)dst->native;
-    auto *scrH = (BufferHandle *)scratchBuffer->native;
+    auto *scrH = (VulkanBufferHandle *)scratchBuffer->native;
 
     // For an update, no geometries are required — the structure is updated in-place
     // using the same geometry that was used to build the source.

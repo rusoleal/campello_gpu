@@ -69,11 +69,14 @@ namespace systems::leal::campello_gpu {
     public:
         ~TemporalUpscaler();
 
+        /** **Non-blocking.** */
         [[nodiscard]] const TemporalUpscalerDescriptor &getDescriptor() const { return descriptor_; }
 
         /**
          * @brief The usage the output texture must have been created with
          * (on Metal: render target and/or storage binding).
+         *
+         * **Non-blocking.**
          */
         [[nodiscard]] TextureUsage outputUsage() const;
     };

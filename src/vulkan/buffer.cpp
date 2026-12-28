@@ -7,90 +7,41 @@
 
 using namespace systems::leal::campello_gpu;
 
-namespace {
-
-// Allocate a small host-visible staging buffer for device-local copy operations.
-// Takes the physical device's memory properties directly (see DeviceData::
-// memoryProperties' doc comment) rather than a VkPhysicalDevice to re-query
-// — they're fixed for the device's lifetime and this runs on every
-// non-host-visible Buffer::upload()/download() call.
-bool createStagingBuffer(VkDevice device,
-                         const VkPhysicalDeviceMemoryProperties &memProperties,
-                         VkDeviceSize size,
-                         VkBufferUsageFlags usage,
-                         VkBuffer &outBuffer,
-                         VkDeviceMemory &outMemory)
-{
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size        = size;
-    bufferInfo.usage       = usage;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    VkBuffer buffer = VK_NULL_HANDLE;
-    if (vkCreateBuffer(device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) {
-        return false;
-    }
-
-    VkMemoryRequirements requirements;
-    vkGetBufferMemoryRequirements(device, buffer, &requirements);
-
-    uint32_t memoryType = findMemoryTypeIndex(requirements.memoryTypeBits, memProperties,
-                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (memoryType == UINT32_MAX) {
-        memoryType = findMemoryTypeIndex(requirements.memoryTypeBits, memProperties,
-                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-    }
-    if (memoryType == UINT32_MAX) {
-        vkDestroyBuffer(device, buffer, nullptr);
-        return false;
-    }
-
-    VkMemoryAllocateInfo allocInfo{};
-    allocInfo.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize  = requirements.size;
-    allocInfo.memoryTypeIndex = memoryType;
-
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (vkAllocateMemory(device, &allocInfo, nullptr, &memory) != VK_SUCCESS) {
-        vkDestroyBuffer(device, buffer, nullptr);
-        return false;
-    }
-
-    vkBindBufferMemory(device, buffer, memory, 0);
-    outBuffer = buffer;
-    outMemory = memory;
-    return true;
+std::shared_ptr<VulkanBufferHandle> systems::leal::campello_gpu::createReadback(DeviceData *deviceData, uint64_t size) {
+    VulkanBufferHandle *handle = createBufferHandle(
+        deviceData, size, (BufferUsage)((int)BufferUsage::mapRead | (int)BufferUsage::copyDst), /*counted=*/false);
+    if (!handle) return nullptr;
+    return std::shared_ptr<VulkanBufferHandle>(handle, [](VulkanBufferHandle *h) { releaseBufferHandle(h, /*counted=*/false); });
 }
 
-} // namespace
+void systems::leal::campello_gpu::releaseBufferHandle(VulkanBufferHandle *data, bool counted) {
+    if (counted) {
+        data->deviceData->bufferCount--;
+        data->deviceData->bufferBytes.fetch_sub(data->allocatedSize);
+    }
+    Transfers::Dropped dropped;
+    dropped.buffer = data->buffer;
+    dropped.memory = data->memory;
+    data->deviceData->transfers.drop(dropped);
+    delete data;
+}
 
 Buffer::Buffer(void *pd) {
     this->native = pd;
 }
 
 Buffer::~Buffer() {
-    auto data = (BufferHandle *)this->native;
-    
-    // Phase 2: Update memory tracking
-    if (data->deviceData) {
-        data->deviceData->bufferCount--;
-        data->deviceData->bufferBytes.fetch_sub(data->allocatedSize);
-    }
-    
-    vkFreeMemory(data->device, data->memory, nullptr);
-    vkDestroyBuffer(data->device, data->buffer, nullptr);
-    delete data;
+    releaseBufferHandle((VulkanBufferHandle *)this->native, /*counted=*/true);
 }
 
 uint64_t Buffer::getLength() {
-    auto data = (BufferHandle *)this->native;
+    auto data = (VulkanBufferHandle *)this->native;
     return data->size;
 }
 
 bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
-    auto handle = (BufferHandle *)this->native;
+    auto handle = (VulkanBufferHandle *)this->native;
+    if (offset > handle->size || length > handle->size - offset) return false;
     if (length == 0) return true;
     if (!data) return false;
 
@@ -132,185 +83,132 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
         return true;
     }
 
-    VkBuffer stagingBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-    if (!createStagingBuffer(handle->device, handle->deviceData->memoryProperties, length,
-                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                             stagingBuffer, stagingMemory)) {
+    DeviceData *d = handle->deviceData;
+    d->transfers.collect();
+    Transfers::Staging staging = d->transfers.reserve(length);
+    if (!staging) return false;
+    memcpy(staging.data, data, length);
+
+    std::lock_guard<std::mutex> lock(d->gpu_mutex);
+    const uint64_t serial = d->transfers.run([&](VkCommandBuffer cmd) {
+        // In order with the work before and after it, which nobody waits for.
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        VkBufferCopy region{staging.offset, offset, length};
+        vkCmdCopyBuffer(cmd, staging.block->buffer, handle->buffer, 1, &region);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    });
+    d->transfers.release(staging, serial);
+    return serial != 0;
+}
+
+// As upload(): the mapped and invalidated range rounded out to
+// nonCoherentAtomSize, clamped to the allocation. Cached memory (mapRead
+// buffers' first choice) may not be coherent, and then an unaligned range is
+// invalid (VUID-VkMappedMemoryRange-offset-00687).
+bool systems::leal::campello_gpu::readHostVisible(VulkanBufferHandle *handle, uint64_t offset, uint64_t length,
+                                                  void *data) {
+    VkDeviceSize atom = handle->deviceData ? handle->deviceData->nonCoherentAtomSize : 1;
+    if (atom == 0) atom = 1;
+    VkDeviceSize alignedOffset = (offset / atom) * atom;
+    VkDeviceSize alignedEnd    = ((offset + length + atom - 1) / atom) * atom;
+    if (alignedEnd > handle->allocatedSize) alignedEnd = handle->allocatedSize;
+    VkDeviceSize mapSize = alignedEnd - alignedOffset;
+
+    void *p;
+    if (vkMapMemory(handle->device, handle->memory, alignedOffset, mapSize, 0, &p) != VK_SUCCESS) {
         return false;
     }
 
-    void *p = nullptr;
-    if (vkMapMemory(handle->device, stagingMemory, 0, length, 0, &p) != VK_SUCCESS) {
-        vkFreeMemory(handle->device, stagingMemory, nullptr);
-        vkDestroyBuffer(handle->device, stagingBuffer, nullptr);
-        return false;
-    }
-    memcpy(p, data, length);
-    vkUnmapMemory(handle->device, stagingMemory);
+    VkMappedMemoryRange range;
+    range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.pNext  = nullptr;
+    range.memory = handle->memory;
+    range.offset = alignedOffset;
+    range.size   = mapSize;
+    vkInvalidateMappedMemoryRanges(handle->device, 1, &range);
 
-    bool success = false;
-    {
-        std::unique_lock<std::mutex> lock;
-        if (handle->deviceData) lock = std::unique_lock<std::mutex>(handle->deviceData->gpu_mutex);
+    memcpy(data, (const uint8_t *)p + (offset - alignedOffset), length);
+    vkUnmapMemory(handle->device, handle->memory);
+    return true;
+}
 
-        VkCommandBufferAllocateInfo allocInfo{};
-        allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool        = handle->commandPool;
-        allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
+// Where a download reads: the buffer itself, or the copy made for it, once
+// `serial` is done.
+struct PendingRead {
+    std::shared_ptr<VulkanBufferHandle> readback;  // null: the buffer itself
+    uint64_t                      serial = 0;
+    bool                          ok = false;
+};
 
-        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-        if (vkAllocateCommandBuffers(handle->device, &allocInfo, &commandBuffer) != VK_SUCCESS) {
-            vkFreeMemory(handle->device, stagingMemory, nullptr);
-            vkDestroyBuffer(handle->device, stagingBuffer, nullptr);
-            return false;
+static PendingRead startRead(VulkanBufferHandle *handle, uint64_t offset, uint64_t length) {
+    DeviceData *d = handle->deviceData;
+    PendingRead r;
+    if (offset > handle->size || length > handle->size - offset) return r;
+    if (handle->isHostVisible) {
+        if (handle->lastCopy) {
+            r.serial = *handle->lastCopy;
+        } else {
+            std::lock_guard<std::mutex> lock(d->gpu_mutex);
+            r.serial = d->transfers.lastSubmitted();
         }
-
-        VkCommandBufferBeginInfo beginInfo{};
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(commandBuffer, &beginInfo);
-
-        VkBufferCopy region{};
-        region.srcOffset = 0;
-        region.dstOffset = offset;
-        region.size      = length;
-        vkCmdCopyBuffer(commandBuffer, stagingBuffer, handle->buffer, 1, &region);
-
-        vkEndCommandBuffer(commandBuffer);
-
-        VkFenceCreateInfo fenceInfo{};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VkFence fence = VK_NULL_HANDLE;
-        if (vkCreateFence(handle->device, &fenceInfo, nullptr, &fence) == VK_SUCCESS) {
-            VkSubmitInfo submitInfo{};
-            submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submitInfo.commandBufferCount = 1;
-            submitInfo.pCommandBuffers    = &commandBuffer;
-            if (vkQueueSubmit(handle->graphicsQueue, 1, &submitInfo, fence) == VK_SUCCESS) {
-                vkWaitForFences(handle->device, 1, &fence, VK_TRUE, UINT64_MAX);
-                success = true;
-            }
-            vkDestroyFence(handle->device, fence, nullptr);
-        }
-
-        vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &commandBuffer);
+        r.ok = true;
+        return r;
     }
-
-    vkFreeMemory(handle->device, stagingMemory, nullptr);
-    vkDestroyBuffer(handle->device, stagingBuffer, nullptr);
-    return success;
+    r.readback = createReadback(d, length);
+    if (!r.readback) return r;
+    std::lock_guard<std::mutex> lock(d->gpu_mutex);
+    r.serial = d->transfers.run([&](VkCommandBuffer cmd) {
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        VkBufferCopy region{offset, 0, length};
+        vkCmdCopyBuffer(cmd, handle->buffer, r.readback->buffer, 1, &region);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    });
+    r.ok = r.serial != 0;
+    return r;
 }
 
 bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
-    auto handle = (BufferHandle *)this->native;
+    auto handle = (VulkanBufferHandle *)this->native;
     if (length == 0) return true;
     if (!data) return false;
-
-    if (handle->isHostVisible) {
-        // As upload(): the mapped and invalidated range rounded out to
-        // nonCoherentAtomSize, clamped to the allocation. Cached memory
-        // (mapRead buffers' first choice) may not be coherent, and then an
-        // unaligned range is invalid (VUID-VkMappedMemoryRange-offset-00687).
-        VkDeviceSize atom = handle->deviceData ? handle->deviceData->nonCoherentAtomSize : 1;
-        if (atom == 0) atom = 1;
-        VkDeviceSize alignedOffset = (offset / atom) * atom;
-        VkDeviceSize alignedEnd    = ((offset + length + atom - 1) / atom) * atom;
-        if (alignedEnd > handle->allocatedSize) alignedEnd = handle->allocatedSize;
-        VkDeviceSize mapSize = alignedEnd - alignedOffset;
-
-        void *p;
-        if (vkMapMemory(handle->device, handle->memory, alignedOffset, mapSize, 0, &p) != VK_SUCCESS) {
-            return false;
-        }
-
-        VkMappedMemoryRange range;
-        range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        range.pNext  = nullptr;
-        range.memory = handle->memory;
-        range.offset = alignedOffset;
-        range.size   = mapSize;
-        vkInvalidateMappedMemoryRanges(handle->device, 1, &range);
-
-        memcpy(data, (const uint8_t *)p + (offset - alignedOffset), length);
-        vkUnmapMemory(handle->device, handle->memory);
-        return true;
-    }
-
-    VkBuffer stagingBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-    if (!createStagingBuffer(handle->device, handle->deviceData->memoryProperties, length,
-                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                             stagingBuffer, stagingMemory)) {
-        return false;
-    }
-
-    bool success = false;
-    {
-        std::unique_lock<std::mutex> lock;
-        if (handle->deviceData) lock = std::unique_lock<std::mutex>(handle->deviceData->gpu_mutex);
-
-        VkCommandBufferAllocateInfo allocInfo{};
-        allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool        = handle->commandPool;
-        allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
-
-        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-        if (vkAllocateCommandBuffers(handle->device, &allocInfo, &commandBuffer) != VK_SUCCESS) {
-            vkFreeMemory(handle->device, stagingMemory, nullptr);
-            vkDestroyBuffer(handle->device, stagingBuffer, nullptr);
-            return false;
-        }
-
-        VkCommandBufferBeginInfo beginInfo{};
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(commandBuffer, &beginInfo);
-
-        VkBufferCopy region{};
-        region.srcOffset = offset;
-        region.dstOffset = 0;
-        region.size      = length;
-        vkCmdCopyBuffer(commandBuffer, handle->buffer, stagingBuffer, 1, &region);
-
-        vkEndCommandBuffer(commandBuffer);
-
-        VkFenceCreateInfo fenceInfo{};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VkFence fence = VK_NULL_HANDLE;
-        if (vkCreateFence(handle->device, &fenceInfo, nullptr, &fence) == VK_SUCCESS) {
-            VkSubmitInfo submitInfo{};
-            submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submitInfo.commandBufferCount = 1;
-            submitInfo.pCommandBuffers    = &commandBuffer;
-            if (vkQueueSubmit(handle->graphicsQueue, 1, &submitInfo, fence) == VK_SUCCESS) {
-                vkWaitForFences(handle->device, 1, &fence, VK_TRUE, UINT64_MAX);
-                success = true;
-            }
-            vkDestroyFence(handle->device, fence, nullptr);
-        }
-
-        vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &commandBuffer);
-    }
-
-    if (success) {
-        void *p = nullptr;
-        if (vkMapMemory(handle->device, stagingMemory, 0, length, 0, &p) == VK_SUCCESS) {
-            memcpy(data, p, length);
-            vkUnmapMemory(handle->device, stagingMemory);
-        } else {
-            success = false;
-        }
-    }
-
-    vkFreeMemory(handle->device, stagingMemory, nullptr);
-    vkDestroyBuffer(handle->device, stagingBuffer, nullptr);
-    return success;
+    PendingRead r = startRead(handle, offset, length);
+    if (!r.ok) return false;
+    handle->deviceData->transfers.waitFor(r.serial, "Buffer::download");
+    return r.readback ? readHostVisible(r.readback.get(), 0, length, data)
+                      : readHostVisible(handle, offset, length, data);
 }
 
 void Buffer::downloadAsync(uint64_t offset, uint64_t length, void *data,
                            std::function<void(bool)> callback) {
-    callback(download(offset, length, data));
+    auto handle = (VulkanBufferHandle *)this->native;
+    DeviceData *d = handle->deviceData;
+    PendingRead r;
+    r.ok = length == 0;
+    if (length > 0 && data) r = startRead(handle, offset, length);
+    d->events.add([d, serial = r.serial] { return d->transfers.isDone(serial); },
+                  [r, self = shared_from_this(), handle, offset, length, data,
+                   callback = std::move(callback)](bool ok) {
+                      ok = ok && r.ok;
+                      if (ok && length > 0) {
+                          ok = r.readback ? readHostVisible(r.readback.get(), 0, length, data)
+                                          : readHostVisible(handle, offset, length, data);
+                      }
+                      if (callback) callback(ok);
+                  });
 }

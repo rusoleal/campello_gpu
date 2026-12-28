@@ -32,6 +32,7 @@ namespace systems::leal::campello_gpu
         friend class CommandEncoder;
         friend class Surface;
         void *native;
+        void *device = nullptr;  // the backend's device data (Metal only)
         CommandBuffer(void *pd);
     public:
         ~CommandBuffer();
@@ -39,8 +40,10 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Returns the GPU execution time in nanoseconds.
          *
-         * This is only valid after the command buffer has completed execution
-         * on the GPU. Returns 0 if timing is not available.
+         * Returns 0 until the command buffer has completed execution on the GPU
+         * (see `Fence::isSignaled()`), and if timing is not available.
+         *
+         * **Non-blocking.**
          *
          * @return GPU execution time in nanoseconds.
          */
@@ -49,12 +52,14 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Asynchronously returns the GPU execution time in nanoseconds.
          *
-         * Non-blocking. The callback is invoked on the main thread when the
-         * timing data is available. On WebGPU/WASM, this avoids `emscripten_sleep`
-         * polling and is safe to call from the browser main thread.
+         * `callback` runs in `Device::processEvents()`, and nowhere else, on
+         * every backend, once the GPU is done with the command buffer.
+         *
+         * **Non-blocking.**
          *
          * @param callback Invoked with the GPU execution time in nanoseconds.
-         *                 A value of 0 means timing is not available.
+         *                 0 if timing is not available, or the command
+         *                 buffer was not submitted.
          */
         void getGPUExecutionTimeAsync(std::function<void(uint64_t)> callback);
     };

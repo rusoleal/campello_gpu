@@ -11,6 +11,7 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/directx/context.cpp
     src/directx/device.cpp
     src/directx/surface.cpp
+    src/common/wait_diagnostics.cpp
     src/directx/fence.cpp
     src/directx/pipeline_layout.cpp
     src/directx/query_set.cpp

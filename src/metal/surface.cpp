@@ -102,7 +102,11 @@ std::shared_ptr<TextureView> Surface::acquireNextTexture() {
     const CGSize size = data->layer->drawableSize();
     if (size.width < 1.0 || size.height < 1.0) return nullptr;
 
-    auto *drawable = data->layer->nextDrawable();
+    CA::MetalDrawable *drawable;
+    {
+        detail::WaitScope wait("Surface::acquireNextTexture");
+        drawable = data->layer->nextDrawable();
+    }
     if (!drawable) return nullptr;
     drawable->retain();
     data->drawable = drawable;
