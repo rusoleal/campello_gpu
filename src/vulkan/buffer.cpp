@@ -7,14 +7,14 @@
 
 using namespace systems::leal::campello_gpu;
 
-auto systems::leal::campello_gpu::createReadback(DeviceData *deviceData, uint64_t size) -> std::shared_ptr<BufferHandle> {
-    BufferHandle *handle = createBufferHandle(
+std::shared_ptr<VulkanBufferHandle> systems::leal::campello_gpu::createReadback(DeviceData *deviceData, uint64_t size) {
+    VulkanBufferHandle *handle = createBufferHandle(
         deviceData, size, (BufferUsage)((int)BufferUsage::mapRead | (int)BufferUsage::copyDst), /*counted=*/false);
     if (!handle) return nullptr;
-    return std::shared_ptr<BufferHandle>(handle, [](BufferHandle *h) { releaseBufferHandle(h, /*counted=*/false); });
+    return std::shared_ptr<VulkanBufferHandle>(handle, [](VulkanBufferHandle *h) { releaseBufferHandle(h, /*counted=*/false); });
 }
 
-void systems::leal::campello_gpu::releaseBufferHandle(BufferHandle *data, bool counted) {
+void systems::leal::campello_gpu::releaseBufferHandle(VulkanBufferHandle *data, bool counted) {
     if (counted) {
         data->deviceData->bufferCount--;
         data->deviceData->bufferBytes.fetch_sub(data->allocatedSize);
@@ -31,16 +31,16 @@ Buffer::Buffer(void *pd) {
 }
 
 Buffer::~Buffer() {
-    releaseBufferHandle((BufferHandle *)this->native, /*counted=*/true);
+    releaseBufferHandle((VulkanBufferHandle *)this->native, /*counted=*/true);
 }
 
 uint64_t Buffer::getLength() {
-    auto data = (BufferHandle *)this->native;
+    auto data = (VulkanBufferHandle *)this->native;
     return data->size;
 }
 
 bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
-    auto handle = (BufferHandle *)this->native;
+    auto handle = (VulkanBufferHandle *)this->native;
     if (offset > handle->size || length > handle->size - offset) return false;
     if (length == 0) return true;
     if (!data) return false;
@@ -113,7 +113,7 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
 // nonCoherentAtomSize, clamped to the allocation. Cached memory (mapRead
 // buffers' first choice) may not be coherent, and then an unaligned range is
 // invalid (VUID-VkMappedMemoryRange-offset-00687).
-bool systems::leal::campello_gpu::readHostVisible(BufferHandle *handle, uint64_t offset, uint64_t length,
+bool systems::leal::campello_gpu::readHostVisible(VulkanBufferHandle *handle, uint64_t offset, uint64_t length,
                                                   void *data) {
     VkDeviceSize atom = handle->deviceData ? handle->deviceData->nonCoherentAtomSize : 1;
     if (atom == 0) atom = 1;
@@ -143,12 +143,12 @@ bool systems::leal::campello_gpu::readHostVisible(BufferHandle *handle, uint64_t
 // Where a download reads: the buffer itself, or the copy made for it, once
 // `serial` is done.
 struct PendingRead {
-    std::shared_ptr<BufferHandle> readback;  // null: the buffer itself
+    std::shared_ptr<VulkanBufferHandle> readback;  // null: the buffer itself
     uint64_t                      serial = 0;
     bool                          ok = false;
 };
 
-static PendingRead startRead(BufferHandle *handle, uint64_t offset, uint64_t length) {
+static PendingRead startRead(VulkanBufferHandle *handle, uint64_t offset, uint64_t length) {
     DeviceData *d = handle->deviceData;
     PendingRead r;
     if (offset > handle->size || length > handle->size - offset) return r;
@@ -184,7 +184,7 @@ static PendingRead startRead(BufferHandle *handle, uint64_t offset, uint64_t len
 }
 
 bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
-    auto handle = (BufferHandle *)this->native;
+    auto handle = (VulkanBufferHandle *)this->native;
     if (length == 0) return true;
     if (!data) return false;
     PendingRead r = startRead(handle, offset, length);
@@ -196,7 +196,7 @@ bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
 
 void Buffer::downloadAsync(uint64_t offset, uint64_t length, void *data,
                            std::function<void(bool)> callback) {
-    auto handle = (BufferHandle *)this->native;
+    auto handle = (VulkanBufferHandle *)this->native;
     DeviceData *d = handle->deviceData;
     PendingRead r;
     r.ok = length == 0;

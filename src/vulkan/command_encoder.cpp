@@ -66,8 +66,8 @@ static void recordCompactedSize(VkCommandBuffer cmd, AccelerationStructureHandle
     as->compactedSizeRecorded = true;
 }
 
-// The commands write `buffer` with a copy (see BufferHandle::lastCopy).
-static void noteCopyInto(CommandEncoderHandle *encoder, const BufferHandle *buffer) {
+// The commands write `buffer` with a copy (see VulkanBufferHandle::lastCopy).
+static void noteCopyInto(CommandEncoderHandle *encoder, const VulkanBufferHandle *buffer) {
     if (buffer->lastCopy) encoder->copiedInto.push_back(buffer->lastCopy);
 }
 
@@ -919,7 +919,7 @@ std::shared_ptr<ComputePassEncoder> CommandEncoder::beginComputePass() {
 void CommandEncoder::clearBuffer(std::shared_ptr<Buffer> buffer,
                                   uint64_t offset, uint64_t size) {
     auto data      = (CommandEncoderHandle *)this->native;
-    auto bufHandle = (BufferHandle *)buffer->native;
+    auto bufHandle = (VulkanBufferHandle *)buffer->native;
     noteCopyInto(data, bufHandle);
     vkCmdFillBuffer(data->commandBuffer, bufHandle->buffer, offset, size, 0);
 }
@@ -930,8 +930,8 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
                                          uint64_t destinationOffset,
                                          uint64_t size) {
     auto data   = (CommandEncoderHandle *)this->native;
-    auto src    = (BufferHandle *)source->native;
-    auto dst    = (BufferHandle *)destination->native;
+    auto src    = (VulkanBufferHandle *)source->native;
+    auto dst    = (VulkanBufferHandle *)destination->native;
     // Earlier copies in this command buffer must land before this one reads
     // or overwrites what they wrote (a copy into a buffer, then out of it).
     // Metal and WebGPU order the commands of an encoder; Vulkan doesn't, and
@@ -992,7 +992,7 @@ void CommandEncoder::copyBufferToTexture(
 {
     if (!source || !destination) return;
     auto data = (CommandEncoderHandle *)this->native;
-    auto bufH = (BufferHandle *)source->native;
+    auto bufH = (VulkanBufferHandle *)source->native;
     auto texH = (TextureHandle *)destination->native;
 
     // Transition destination to TRANSFER_DST_OPTIMAL. oldLayout is always
@@ -1069,7 +1069,7 @@ void CommandEncoder::copyBufferToTextureRegion(
 {
     if (!source || !destination || width == 0 || height == 0 || bytesPerRow == 0) return;
     auto data = (CommandEncoderHandle *)this->native;
-    auto bufH = (BufferHandle *)source->native;
+    auto bufH = (VulkanBufferHandle *)source->native;
     auto texH = (TextureHandle *)destination->native;
 
     // Unlike copyBufferToTexture, the rest of the texture must survive: the
@@ -1126,7 +1126,7 @@ void CommandEncoder::copyTextureToBuffer(
     if (!source || !destination) return;
     auto data = (CommandEncoderHandle *)this->native;
     auto texH = (TextureHandle *)source->native;
-    auto bufH = (BufferHandle *)destination->native;
+    auto bufH = (VulkanBufferHandle *)destination->native;
 
     // Transition source image to TRANSFER_SRC_OPTIMAL.
     VkImageMemoryBarrier barrier{};
@@ -1450,7 +1450,7 @@ void CommandEncoder::resolveQuerySet(std::shared_ptr<QuerySet> querySet,
                                       uint64_t destinationOffset) {
     auto data     = (CommandEncoderHandle *)this->native;
     auto qs       = (QuerySetHandle *)querySet->native;
-    auto dst      = (BufferHandle *)destination->native;
+    auto dst      = (VulkanBufferHandle *)destination->native;
     noteCopyInto(data, dst);
     vkCmdCopyQueryPoolResults(data->commandBuffer,
                               qs->queryPool,
@@ -1569,7 +1569,7 @@ void CommandEncoder::buildAccelerationStructure(
     if (!pfnCmdBuildAccelerationStructuresKHR) return;
     auto *data   = (CommandEncoderHandle *)this->native;
     auto *asH    = (AccelerationStructureHandle *)dst->native;
-    auto *scrH   = (BufferHandle *)scratchBuffer->native;
+    auto *scrH   = (VulkanBufferHandle *)scratchBuffer->native;
 
     std::vector<VkAccelerationStructureGeometryKHR> geometries;
     std::vector<uint32_t> primCounts;
@@ -1588,17 +1588,17 @@ void CommandEncoder::buildAccelerationStructure(
             tri.maxVertex    = g.vertexCount > 0 ? g.vertexCount - 1 : 0;
             tri.indexType    = VK_INDEX_TYPE_NONE_KHR;
             if (g.vertexBuffer) {
-                auto *vh = (BufferHandle *)g.vertexBuffer->native;
+                auto *vh = (VulkanBufferHandle *)g.vertexBuffer->native;
                 tri.vertexData.deviceAddress = bufAddr(data->device, vh->buffer) + g.vertexOffset;
             }
             if (g.indexBuffer) {
-                auto *ih = (BufferHandle *)g.indexBuffer->native;
+                auto *ih = (VulkanBufferHandle *)g.indexBuffer->native;
                 tri.indexType = (g.indexFormat == IndexFormat::uint16)
                                 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                 tri.indexData.deviceAddress = bufAddr(data->device, ih->buffer);
             }
             if (g.transformBuffer) {
-                auto *th = (BufferHandle *)g.transformBuffer->native;
+                auto *th = (VulkanBufferHandle *)g.transformBuffer->native;
                 tri.transformData.deviceAddress = bufAddr(data->device, th->buffer) + g.transformOffset;
             }
             primCounts.push_back(g.indexBuffer ? g.indexCount / 3 : g.vertexCount / 3);
@@ -1608,7 +1608,7 @@ void CommandEncoder::buildAccelerationStructure(
             aabb.sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
             aabb.stride = g.aabbStride;
             if (g.aabbBuffer) {
-                auto *ab = (BufferHandle *)g.aabbBuffer->native;
+                auto *ab = (VulkanBufferHandle *)g.aabbBuffer->native;
                 aabb.data.deviceAddress = bufAddr(data->device, ab->buffer) + g.aabbOffset;
             }
             primCounts.push_back(g.aabbCount);
@@ -1654,7 +1654,7 @@ void CommandEncoder::buildAccelerationStructure(
     if (!pfnCmdBuildAccelerationStructuresKHR) return;
     auto *data = (CommandEncoderHandle *)this->native;
     auto *asH  = (AccelerationStructureHandle *)dst->native;
-    auto *scrH = (BufferHandle *)scratchBuffer->native;
+    auto *scrH = (VulkanBufferHandle *)scratchBuffer->native;
 
     // Build VkAccelerationStructureInstanceKHR array from descriptor.
     struct VkInstance {
@@ -1788,7 +1788,7 @@ void CommandEncoder::updateAccelerationStructure(
     auto *data = (CommandEncoderHandle *)this->native;
     auto *srcH = (AccelerationStructureHandle *)src->native;
     auto *dstH = (AccelerationStructureHandle *)dst->native;
-    auto *scrH = (BufferHandle *)scratchBuffer->native;
+    auto *scrH = (VulkanBufferHandle *)scratchBuffer->native;
 
     // For an update, no geometries are required — the structure is updated in-place
     // using the same geometry that was used to build the source.

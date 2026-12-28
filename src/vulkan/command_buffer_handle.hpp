@@ -50,7 +50,7 @@ namespace systems::leal::campello_gpu {
         uint64_t gpuEndTimestamp = 0;
         /// The submission (see Transfers), 0 until submit().
         uint64_t serial = 0;
-        /// BufferHandle::lastCopy of the buffers it copies into.
+        /// VulkanBufferHandle::lastCopy of the buffers it copies into.
         std::vector<std::shared_ptr<std::atomic<uint64_t>>> copiedInto;
         /// Waited for by the submission: external images' acquire fences.
         std::vector<VkSemaphore> waitSemaphores;

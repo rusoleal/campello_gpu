@@ -52,7 +52,7 @@ void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer,
                                       uint64_t indirectOffset) {
     auto data      = (RenderPassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
-    auto bufHandle = (BufferHandle *)indirectBuffer->native;
+    auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndirectCommand)=16
     vkCmdDrawIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 16);
 }
@@ -61,7 +61,7 @@ void RenderPassEncoder::drawIndexedIndirect(std::shared_ptr<Buffer> indirectBuff
                                              uint64_t indirectOffset) {
     auto data      = (RenderPassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
-    auto bufHandle = (BufferHandle *)indirectBuffer->native;
+    auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndexedIndirectCommand)=20
     vkCmdDrawIndexedIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 20);
 }
@@ -229,7 +229,7 @@ void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer,
                                         IndexFormat indexFormat,
                                         uint64_t offset, int64_t size) {
     auto data      = (RenderPassEncoderHandle *)native;
-    auto bufHandle = (BufferHandle *)buffer->native;
+    auto bufHandle = (VulkanBufferHandle *)buffer->native;
     VkIndexType vkType = (indexFormat == IndexFormat::uint16)
                              ? VK_INDEX_TYPE_UINT16
                              : VK_INDEX_TYPE_UINT32;
@@ -311,7 +311,7 @@ void RenderPassEncoder::setStencilReference(uint32_t reference) {
 void RenderPassEncoder::setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
                                          uint64_t offset, int64_t size) {
     auto data      = (RenderPassEncoderHandle *)native;
-    auto bufHandle = (BufferHandle *)buffer->native;
+    auto bufHandle = (VulkanBufferHandle *)buffer->native;
     vkCmdBindVertexBuffers(data->commandBuffer, slot, 1, &bufHandle->buffer, &offset);
 }
 

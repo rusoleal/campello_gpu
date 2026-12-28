@@ -244,10 +244,10 @@ TextureUsage Texture::getUsage() {
 }
 
 // Submits the copy into a buffer the CPU can read. Null on failure.
-static std::shared_ptr<BufferHandle> startRead(TextureHandle *handle, uint32_t mipLevel, uint32_t arrayLayer,
+static std::shared_ptr<VulkanBufferHandle> startRead(TextureHandle *handle, uint32_t mipLevel, uint32_t arrayLayer,
                                                uint64_t length, uint64_t &serial) {
     DeviceData *d = handle->deviceData;
-    std::shared_ptr<BufferHandle> readback = createReadback(d, length);
+    std::shared_ptr<VulkanBufferHandle> readback = createReadback(d, length);
     if (!readback) return nullptr;
     std::lock_guard<std::mutex> lock(d->gpu_mutex);
     serial = d->transfers.run([&](VkCommandBuffer cmd) {
@@ -323,7 +323,7 @@ void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, 
     auto handle = (TextureHandle *)native;
     DeviceData *d = handle->deviceData;
     uint64_t serial = 0;
-    std::shared_ptr<BufferHandle> readback;
+    std::shared_ptr<VulkanBufferHandle> readback;
     if (data && length > 0) readback = startRead(handle, mipLevel, arrayLayer, length, serial);
     d->events.add([d, serial] { return d->transfers.isDone(serial); },
                   [readback, length, data, callback = std::move(callback)](bool ok) {

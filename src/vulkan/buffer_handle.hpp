@@ -10,7 +10,8 @@ namespace systems::leal::campello_gpu {
 
     struct DeviceData;  // Forward declaration
 
-    struct BufferHandle {
+    // (Not BufferHandle: the HarmonyOS SDK has a global one.)
+    struct VulkanBufferHandle {
         VkDevice       device;
         VkBuffer       buffer;
         VkDeviceMemory memory;
@@ -27,15 +28,15 @@ namespace systems::leal::campello_gpu {
 
     /// The body of Device::createBuffer(). Internal buffers (readback) are not
     /// `counted` in the device's metrics. nullptr on failure.
-    BufferHandle *createBufferHandle(DeviceData *deviceData, uint64_t size, BufferUsage usage, bool counted);
+    VulkanBufferHandle *createBufferHandle(DeviceData *deviceData, uint64_t size, BufferUsage usage, bool counted);
 
     /// Destroys the buffer once the GPU is done with it.
-    void releaseBufferHandle(BufferHandle *handle, bool counted);
+    void releaseBufferHandle(VulkanBufferHandle *handle, bool counted);
 
     /// A mapRead buffer for one download.
-    std::shared_ptr<BufferHandle> createReadback(DeviceData *deviceData, uint64_t size);
+    std::shared_ptr<VulkanBufferHandle> createReadback(DeviceData *deviceData, uint64_t size);
 
     /// Copies out of a host-visible buffer, with no wait.
-    bool readHostVisible(BufferHandle *handle, uint64_t offset, uint64_t length, void *data);
+    bool readHostVisible(VulkanBufferHandle *handle, uint64_t offset, uint64_t length, void *data);
 
 }

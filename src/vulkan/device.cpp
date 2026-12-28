@@ -1910,13 +1910,12 @@ uint32_t findMemoryType(uint32_t typeFilter, VkPhysicalDeviceMemoryProperties &m
 
 std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
 {
-    BufferHandle *handle = createBufferHandle((DeviceData *)this->native, size, usage, /*counted=*/true);
+    VulkanBufferHandle *handle = createBufferHandle((DeviceData *)this->native, size, usage, /*counted=*/true);
     return handle ? std::shared_ptr<Buffer>(new Buffer(handle)) : nullptr;
 }
 
-// (Trailing return type: the HarmonyOS SDK has a global BufferHandle too.)
-auto systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uint64_t size, BufferUsage usage,
-                                                     bool counted) -> BufferHandle *
+VulkanBufferHandle *systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uint64_t size,
+                                                                    BufferUsage usage, bool counted)
 {
 
     const bool needsHostVisible = ((int)usage & (int)BufferUsage::mapRead) ||
@@ -2029,7 +2028,7 @@ auto systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uin
 
     const VkMemoryPropertyFlags allocatedFlags = memProperties.memoryTypes[memoryType].propertyFlags;
 
-    BufferHandle *toReturn = new BufferHandle();
+    VulkanBufferHandle *toReturn = new VulkanBufferHandle();
     toReturn->device         = deviceData->device;
     toReturn->buffer         = bufferHandle;
     toReturn->memory         = memoryHandle;
@@ -3486,7 +3485,7 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
 
         if (std::holds_alternative<BufferBinding>(entry.resource)) {
             const auto &bb     = std::get<BufferBinding>(entry.resource);
-            auto bufHandle     = (BufferHandle *)bb.buffer->native;
+            auto bufHandle     = (VulkanBufferHandle *)bb.buffer->native;
             bufferInfos[a].buffer = bufHandle->buffer;
             bufferInfos[a].offset = bb.offset;
             bufferInfos[a].range  = bb.size;
@@ -4555,7 +4554,7 @@ Device::createBottomLevelAccelerationStructure(
 
     auto bufAddr = [d](const std::shared_ptr<Buffer> &buf, uint64_t offset) -> VkDeviceAddress {
         if (!buf) return 0;
-        auto *bh = (BufferHandle *)buf->native;
+        auto *bh = (VulkanBufferHandle *)buf->native;
         return getBufferDeviceAddr(d->device, bh->buffer) + offset;
     };
 
