@@ -3,6 +3,7 @@
 #include <TargetConditionals.h>
 #include "Metal.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -11,6 +12,8 @@
 #include <campello_gpu/metrics.hpp>
 #include <campello_gpu/surface.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
+#include "../common/event_queue.hpp"
+#include "../common/wait_scope.hpp"
 
 // Forward declarations for Metal classes
 namespace MTL {
@@ -84,6 +87,40 @@ struct MetalFenceData {
     }
 };
 
+/// The command buffer commits of a device that the GPU hasn't finished.
+/// Shared with the completed handlers, which may run after the device is gone.
+struct MetalPacing {
+    // As many as Metal's own default limit, past which it blocks.
+    static constexpr uint32_t kMaxUnfinished = 64;
+    // The queue's limit, so far up that uploads and downloads never reach it.
+    static constexpr uint32_t kQueueLimit = 4096;
+
+    std::mutex              mutex;
+    std::condition_variable cv;
+    uint32_t                unfinished = 0;  // Device::submit() ones
+
+    void finished() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            --unfinished;
+        }
+        cv.notify_all();
+    }
+};
+
+inline bool isFinished(MTL::CommandBuffer *cmd) {
+    return !cmd || cmd->status() >= MTL::CommandBufferStatusCompleted;
+}
+
+/// Waits for a committed command buffer. `function`: see WaitScope.
+inline void waitUntilFinished(MTL::CommandBuffer *cmd, const char *function) {
+    if (isFinished(cmd)) return;
+    detail::WaitScope wait(function);
+    cmd->waitUntilCompleted();
+}
+
+using MetalCommands = NS::SharedPtr<MTL::CommandBuffer>;
+
 /**
  * @brief Metal-specific device data structure.
  * 
@@ -93,6 +130,24 @@ struct MetalFenceData {
 struct MetalDeviceData {
     MTL::Device       *device;
     MTL::CommandQueue *commandQueue;
+
+    std::shared_ptr<MetalPacing> pacing = std::make_shared<MetalPacing>();
+    // Results waiting for Device::processEvents().
+    detail::EventQueue events;
+
+    /// Commits; every commit to the queue goes through here. The queue
+    /// finishes in order, so once the last one is done all are.
+    void commit(MTL::CommandBuffer *cmd) {
+        std::lock_guard<std::mutex> lock(lastCommitMutex);
+        cmd->commit();
+        lastCommit = NS::RetainPtr(cmd);
+    }
+    MetalCommands committedLast() {
+        std::lock_guard<std::mutex> lock(lastCommitMutex);
+        return lastCommit;
+    }
+    std::mutex    lastCommitMutex;
+    MetalCommands lastCommit;
 
     // copyExternalImageToTexture() state (external_image.mm), created on first use.
     void *externalImageConverter = nullptr;

@@ -50,6 +50,7 @@ namespace systems::leal::campello_gpu
     {
         friend class Device;
         void *native;
+        void *device = nullptr;  // the backend's device data (Metal only)
 
         CommandEncoder(void *pd);
     public:
@@ -62,6 +63,8 @@ namespace systems::leal::campello_gpu
          * All compute dispatches must happen inside a compute pass. Only one pass
          * (render or compute) may be active on an encoder at a time.
          *
+         * **Non-blocking.**
+         *
          * @return A `ComputePassEncoder` for recording compute commands.
          */
         std::shared_ptr<ComputePassEncoder> beginComputePass();
@@ -72,6 +75,10 @@ namespace systems::leal::campello_gpu
          * The `descriptor` specifies the color and depth/stencil attachments, their
          * load/store actions, and clear values. Only one pass may be active at a time.
          *
+         * **Non-blocking**, except when an attachment has no view (the device's own
+         * window): then **blocking**, it waits for the display. A `Surface`'s wait
+         * is in `Surface::acquireNextTexture()`.
+         *
          * @param descriptor Configuration for the render pass attachments.
          * @return A `RenderPassEncoder` for recording draw commands.
          */
@@ -79,6 +86,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Fills a region of a buffer with zeros.
+         *
+         * **Non-blocking.**
          *
          * @param buffer The target buffer.
          * @param offset Byte offset within the buffer at which to start clearing.
@@ -88,6 +97,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Copies a region of bytes from one buffer to another.
+         *
+         * **Non-blocking.**
          *
          * @param source             Source buffer.
          * @param sourceOffset       Byte offset within the source.
@@ -104,6 +115,8 @@ namespace systems::leal::campello_gpu
          *
          * The buffer must have been created with `BufferUsage::copySrc`.
          * The texture must have been created with `TextureUsage::copyDst`.
+         *
+         * **Non-blocking.**
          *
          * @param source            Source buffer.
          * @param sourceOffset      Byte offset within the buffer to the first texel.
@@ -133,6 +146,8 @@ namespace systems::leal::campello_gpu
          * which needs `bytesPerRow` aligned to 256. (D3D12 copies need rows
          * 256 bytes apart from an offset of a multiple of 512: other layouts
          * go through a staging buffer there, a copy per row.)
+         *
+         * **Non-blocking.**
          *
          * @param source            Source buffer (`BufferUsage::copySrc`).
          * @param sourceOffset      Byte offset of the rectangle's first texel in the buffer.
@@ -165,6 +180,8 @@ namespace systems::leal::campello_gpu
          * The buffer must have been created with `BufferUsage::copyDst` usage.
          * The texture must have been created with `TextureUsage::copySrc` usage.
          *
+         * **Non-blocking.**
+         *
          * @param source        Source texture to copy from.
          * @param mipLevel      Mip level of the texture to copy.
          * @param arrayLayer    Array layer (for array textures) or depth slice (for 3D) to copy.
@@ -192,6 +209,8 @@ namespace systems::leal::campello_gpu
          * created with `TextureUsage::copySrc` (or be a render-target texture that
          * supports blit reads on the platform), and the destination must have
          * `TextureUsage::copyDst`.
+         *
+         * **Non-blocking.**
          *
          * @param source             Source texture.
          * @param srcMipLevel        Mip level of the source to copy from.
@@ -224,6 +243,8 @@ namespace systems::leal::campello_gpu
          * TextureUsage::renderTarget there (and a filterable colour format);
          * without it this returns false and leaves the mips as they were.
          *
+         * **Non-blocking.**
+         *
          * @param texture The texture to generate mipmaps for.
          */
         bool generateMipmaps(std::shared_ptr<Texture> texture);
@@ -233,6 +254,8 @@ namespace systems::leal::campello_gpu
          *
          * After calling `finish()` the encoder must not be used again. The returned
          * `CommandBuffer` is ready to be submitted with `Device::submit()`.
+         *
+         * **Non-blocking.**
          *
          * @return A `CommandBuffer` containing all recorded commands.
          */
@@ -244,6 +267,8 @@ namespace systems::leal::campello_gpu
          * Resolves `queryCount` query slots starting at `firstQuery` from `querySet`
          * into `destination` at `destinationOffset`. The resolved data is 8 bytes
          * (uint64) per query slot.
+         *
+         * **Non-blocking.**
          *
          * @param querySet            The query set to read from.
          * @param firstQuery          Index of the first query slot to resolve.
@@ -262,6 +287,8 @@ namespace systems::leal::campello_gpu
          * when this command executes. Resolve the value to a buffer later with
          * `resolveQuerySet()`.
          *
+         * **Non-blocking.**
+         *
          * @param querySet   The query set that receives the timestamp.
          * @param queryIndex Index of the slot to write into.
          */
@@ -279,6 +306,8 @@ namespace systems::leal::campello_gpu
          *
          * Requires `Feature::raytracing` on the device.
          *
+         * **Non-blocking.**
+         *
          * @return A `RayTracingPassEncoder` for recording ray dispatch commands.
          */
         std::shared_ptr<RayTracingPassEncoder> beginRayTracingPass();
@@ -291,6 +320,8 @@ namespace systems::leal::campello_gpu
          * with `Device::createBottomLevelAccelerationStructure(descriptor)` using the
          * same descriptor. `scratchBuffer` must be at least
          * `dst->getBuildScratchSize()` bytes with `BufferUsage::storage`.
+         *
+         * **Non-blocking.**
          *
          * @param dst          The acceleration structure to build into.
          * @param descriptor   Geometry and build-flag configuration (must match creation).
@@ -309,6 +340,8 @@ namespace systems::leal::campello_gpu
          * `scratchBuffer` must be at least `dst->getBuildScratchSize()` bytes with
          * `BufferUsage::storage`.
          *
+         * **Non-blocking.**
+         *
          * @param dst          The acceleration structure to build into.
          * @param descriptor   Instance list and build-flag configuration (must match creation).
          * @param scratchBuffer Temporary GPU scratch space for the builder.
@@ -325,6 +358,8 @@ namespace systems::leal::campello_gpu
          * been created with `AccelerationStructureBuildFlag::allowUpdate`.
          * `scratchBuffer` must be at least `dst->getUpdateScratchSize()` bytes.
          *
+         * **Non-blocking.**
+         *
          * @param src          Source structure (previous frame's AS).
          * @param dst          Destination structure to update in place.
          * @param scratchBuffer Temporary GPU scratch space for the update.
@@ -339,6 +374,8 @@ namespace systems::leal::campello_gpu
          * inputs' frame, depth and motion into the output, at the point
          * of the command buffer it's recorded (no pass may be open).
          * Does nothing where temporal upscaling is unsupported.
+         *
+         * **Non-blocking.**
          */
         void encodeTemporalUpscale(std::shared_ptr<TemporalUpscaler> upscaler, const TemporalUpscaleInputs &inputs);
 
@@ -349,6 +386,8 @@ namespace systems::leal::campello_gpu
          * this is a compacting copy (see `AccelerationStructure::getCompactedSize()`).
          * Otherwise it clones `src` into `dst`, which must have been created with
          * the same descriptor.
+         *
+         * **Non-blocking.**
          *
          * @param src Source acceleration structure (built).
          * @param dst Destination acceleration structure.
@@ -367,6 +406,8 @@ namespace systems::leal::campello_gpu
          * after this returns: the backend keeps its own reference until the
          * command buffer completes. On the web the browser's copy of the
          * image runs immediately, before this command buffer is submitted.
+         *
+         * **Non-blocking.**
          *
          * @param source  The image; see `ExternalImage` and
          *                `Device::supportsExternalImage()`.

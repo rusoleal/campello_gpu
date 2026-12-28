@@ -26,6 +26,7 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/metal/context.cpp
     src/metal/device.cpp
     src/metal/surface.cpp
+    src/common/wait_diagnostics.cpp
     src/metal/fence.cpp
     src/metal/pipeline_layout.cpp
     src/metal/acceleration_structure.cpp

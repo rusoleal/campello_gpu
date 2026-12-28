@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <functional>
+#include <memory>
 
 namespace systems::leal::campello_gpu
 {
@@ -26,7 +27,7 @@ namespace systems::leal::campello_gpu
      * ub->upload(0, sizeof(Uniforms), &uniforms);
      * @endcode
      */
-    class Buffer
+    class Buffer : public std::enable_shared_from_this<Buffer>
     {
         friend class Device;
         friend class CommandEncoder;
@@ -41,6 +42,9 @@ namespace systems::leal::campello_gpu
     public:
         /**
          * @brief Returns the size of this buffer in bytes.
+         *
+         * **Non-blocking.**
+         *
          * @return Allocated byte length of the buffer.
          */
         uint64_t getLength();
@@ -49,13 +53,18 @@ namespace systems::leal::campello_gpu
          * @brief Uploads CPU data into the buffer.
          *
          * Writes `length` bytes from `data` into the buffer starting at `offset`.
-         * The buffer must have been created with host-visible storage (the default
-         * on most backends for non-private buffers).
+         *
+         * Later submissions see the new data. Earlier ones that haven't finished
+         * may see either: where the buffer is CPU-visible memory, the write
+         * happens at once. Write to another buffer to keep what they read.
+         *
+         * **Non-blocking.**
          *
          * @param offset  Byte offset within the buffer at which to begin writing.
          * @param length  Number of bytes to write.
          * @param data    Pointer to the source data.
-         * @return `true` on success, `false` if the write could not be completed.
+         * @return `true` on success, `false` if the range is outside the buffer or
+         *         there is no memory left for the data on its way to the GPU.
          */
         bool upload(uint64_t offset, uint64_t length, void *data);
 
@@ -63,11 +72,14 @@ namespace systems::leal::campello_gpu
          * @brief Downloads GPU buffer data to CPU memory.
          *
          * Copies `length` bytes from the GPU buffer starting at `offset` into the
-         * provided CPU memory pointer. The buffer must have been created with
-         * `BufferUsage::copyDst` and be in a state accessible for readback.
+         * provided CPU memory pointer, as they are after everything submitted
+         * before this call: no fence is needed.
          *
          * For textures, use `CommandEncoder::copyTextureToBuffer()` first to copy
          * texture data into a buffer, then call `download()` on that buffer.
+         *
+         * **Blocking**: may wait for the GPU to finish the work before it.
+         * `downloadAsync()` doesn't wait.
          *
          * @param offset  Byte offset within the buffer at which to begin reading.
          * @param length  Number of bytes to read.
@@ -79,9 +91,12 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Asynchronously downloads GPU buffer data to CPU memory.
          *
-         * Non-blocking. The callback is invoked on the main thread when the
-         * download completes. On WebGPU/WASM, this avoids `emscripten_sleep`
-         * polling and is safe to call from the browser main thread.
+         * The bytes are what the buffer holds after everything submitted before
+         * this call. `callback` runs in `Device::processEvents()`, and nowhere
+         * else, on every backend. `data` must stay valid until then; the buffer
+         * may be dropped.
+         *
+         * **Non-blocking.**
          *
          * @param offset   Byte offset within the buffer at which to begin reading.
          * @param length   Number of bytes to read.

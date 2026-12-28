@@ -84,8 +84,10 @@ namespace systems::leal::campello_gpu
         void *native;
 
         Device(void *data);
+        std::shared_ptr<CommandEncoder> newCommandEncoder(bool mayWait);
 
     public:
+        /** @brief **Blocking**: waits for the GPU. See `processEvents()` for results not delivered yet. */
         ~Device();
 
         // ------------------------------------------------------------------
@@ -94,6 +96,9 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Returns a human-readable name for the GPU adapter.
+         *
+         * **Non-blocking.**
+         *
          * @return Adapter name string (e.g. "Apple M2" or "Intel UHD Graphics 630").
          */
         std::string getName();
@@ -103,6 +108,8 @@ namespace systems::leal::campello_gpu
          *
          * Features must be queried before use; relying on unsupported features is
          * undefined behaviour.
+         *
+         * **Non-blocking.**
          *
          * @return Set of `Feature` enum values available on this device.
          */
@@ -121,7 +128,7 @@ namespace systems::leal::campello_gpu
         // it on the queue below, after the campello_gpu submission it depends
         // on, and leave resources as you found them.
 
-        /** @brief The graphics API this device runs on. */
+        /** @brief The graphics API this device runs on. **Non-blocking.** */
         Backend getBackend();
 
         // ------------------------------------------------------------------
@@ -143,6 +150,8 @@ namespace systems::leal::campello_gpu
          *
          * Direct3D 12 only, for now; Metal, Vulkan and WebGPU ignore it.
          * Empty (the default): nothing is kept.
+         *
+         * **Non-blocking.**
          */
         void setPipelineCacheDirectory(const std::string &directory);
 
@@ -155,6 +164,8 @@ namespace systems::leal::campello_gpu
          * | Vulkan | `VkDevice` |
          * | Direct3D 12 | `ID3D12Device*` |
          * | WebGPU | `WGPUDevice` (same as `getNativeWGPUDevice()`) |
+         *
+         * **Non-blocking.**
          */
         void *getNativeHandle();
 
@@ -170,6 +181,8 @@ namespace systems::leal::campello_gpu
          * | Vulkan | `VkQueue` (the graphics queue) |
          * | Direct3D 12 | `ID3D12CommandQueue*` (the direct queue) |
          * | WebGPU | `WGPUQueue` |
+         *
+         * **Non-blocking.**
          */
         void *getNativeQueueHandle();
 
@@ -190,6 +203,8 @@ namespace systems::leal::campello_gpu
          * and WebGPU do not implement cooperative matrix at all yet. All
          * three return an empty vector.
          *
+         * **Non-blocking.**
+         *
          * @return The supported tile shape/type combinations, or empty if
          *         `Feature::cooperativeMatrix` is absent or this backend
          *         doesn't expose per-shape data.
@@ -205,6 +220,8 @@ namespace systems::leal::campello_gpu
          * check `pipelines` before creating ray tracing pipelines, and keep
          * `RayTracingPipelineDescriptor::maxRecursionDepth` within
          * `maxRecursionDepth`.
+         *
+         * **Non-blocking.**
          *
          * @return The device's ray tracing capabilities; all-default
          *         (`RayTracingTier::none`) when ray tracing is unavailable.
@@ -224,6 +241,8 @@ namespace systems::leal::campello_gpu
          *
          * Ignored by the hardware backends.
          *
+         * **Non-blocking.**
+         *
          * @param bytes Page size in bytes; 0 restores the default.
          */
         void setAccelerationStructureHeapHint(uint64_t bytes);
@@ -238,6 +257,8 @@ namespace systems::leal::campello_gpu
          * Note: Not all backends support all fields. Fields that cannot be queried
          * will be set to 0. Check hasUnifiedMemory to understand memory architecture.
          *
+         * **Non-blocking.**
+         *
          * @return DeviceMemoryInfo with driver-reported memory statistics.
          */
         DeviceMemoryInfo getMemoryInfo();
@@ -248,6 +269,8 @@ namespace systems::leal::campello_gpu
          * These counters track live resources created through this Device.
          * They increment on creation and decrement on destruction.
          *
+         * **Non-blocking.**
+         *
          * @return ResourceCounters with current resource counts.
          */
         ResourceCounters getResourceCounters();
@@ -256,6 +279,8 @@ namespace systems::leal::campello_gpu
          * @brief Returns command submission statistics.
          *
          * These counters accumulate since device creation or the last reset.
+         *
+         * **Non-blocking.**
          *
          * @return CommandStats with accumulated command counts.
          */
@@ -267,6 +292,8 @@ namespace systems::leal::campello_gpu
          * Equivalent to querying getMemoryInfo(), getResourceCounters(), and
          * getCommandStats() in a single call.
          *
+         * **Non-blocking.**
+         *
          * @return Metrics struct with all available metrics.
          */
         Metrics getMetrics();
@@ -276,6 +303,8 @@ namespace systems::leal::campello_gpu
          *
          * This resets all counters in CommandStats. Resource counters and
          * memory info are not affected.
+         *
+         * **Non-blocking.**
          */
         void resetCommandStats();
 
@@ -289,6 +318,8 @@ namespace systems::leal::campello_gpu
          * Provides per-resource-type byte counts and peak allocation tracking.
          * Useful for memory profiling and leak detection.
          *
+         * **Non-blocking.**
+         *
          * @return ResourceMemoryStats with current and peak memory usage per type.
          */
         ResourceMemoryStats getResourceMemoryStats();
@@ -299,6 +330,8 @@ namespace systems::leal::campello_gpu
          * This resets all peak_* fields in ResourceMemoryStats to their
          * current values. Useful for measuring memory spikes over specific
          * time periods or operations.
+         *
+         * **Non-blocking.**
          */
         void resetPeakMemoryStats();
 
@@ -313,6 +346,8 @@ namespace systems::leal::campello_gpu
          * passes. Times are in nanoseconds. Use resetPassPerformanceStats()
          * to start a new measurement period.
          *
+         * **Non-blocking.**
+         *
          * @return PassPerformanceStats with GPU timing data.
          */
         PassPerformanceStats getPassPerformanceStats();
@@ -322,6 +357,8 @@ namespace systems::leal::campello_gpu
          *
          * This resets all timing counters in PassPerformanceStats. Call this
          * before starting a new profiling period.
+         *
+         * **Non-blocking.**
          */
         void resetPassPerformanceStats();
 
@@ -330,6 +367,8 @@ namespace systems::leal::campello_gpu
          *
          * Compares current memory usage against configured budget thresholds
          * to determine if the system is under memory pressure.
+         *
+         * **Non-blocking.**
          *
          * @return MemoryPressureLevel indicating current pressure state.
          */
@@ -342,12 +381,16 @@ namespace systems::leal::campello_gpu
          * automatic resource eviction behavior. The budget is applied
          * immediately.
          *
+         * **Non-blocking.**
+         *
          * @param budget MemoryBudget configuration structure.
          */
         void setMemoryBudget(const MemoryBudget& budget);
 
         /**
          * @brief Gets the current memory budget configuration.
+         *
+         * **Non-blocking.**
          *
          * @return Current MemoryBudget settings.
          */
@@ -362,6 +405,8 @@ namespace systems::leal::campello_gpu
          *
          * Pass nullptr to unregister the callback.
          *
+         * **Non-blocking.**
+         *
          * @param callback MemoryPressureCallback function or nullptr.
          */
         void setMemoryPressureCallback(MemoryPressureCallback callback);
@@ -373,6 +418,8 @@ namespace systems::leal::campello_gpu
          * automatic eviction is enabled, this may evict resources. Returns
          * the current pressure level after any eviction.
          *
+         * **Non-blocking.**
+         *
          * @return MemoryPressureLevel after handling pressure.
          */
         MemoryPressureLevel checkMemoryPressure();
@@ -382,6 +429,8 @@ namespace systems::leal::campello_gpu
          *
          * Equivalent to getMetrics() plus GPU pass performance stats.
          * This is a convenience method for comprehensive profiling.
+         *
+         * **Non-blocking.**
          *
          * @return MetricsWithTiming with all metrics and timing data.
          */
@@ -393,6 +442,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Creates a GPU texture.
+         *
+         * **Non-blocking.**
          *
          * @param type       Dimensionality: `tt1d`, `tt2d`, or `tt3d`.
          * @param pixelFormat Data format of each texel (e.g. `rgba8unorm`).
@@ -425,6 +476,8 @@ namespace systems::leal::campello_gpu
          * `campello_gpu` does not take ownership of any file descriptor in
          * `descriptor` — see `DmaBufTextureDescriptor` for the exact contract.
          *
+         * **Non-blocking.**
+         *
          * @param descriptor Buffer geometry, format, DRM modifier, and plane fds.
          * @return A new `Texture`, or `nullptr` on failure (including when
          *         `descriptor.planeCount != 1` — multi-planar import is not
@@ -441,6 +494,8 @@ namespace systems::leal::campello_gpu
          * queries — i.e. to tell wlroots' buffer allocator (typically GBM)
          * which modifiers are actually usable here, before it allocates a
          * buffer this device will then import via `createTextureFromDmaBuf()`.
+         *
+         * **Non-blocking.**
          *
          * @param format        Pixel format to query.
          * @param requiredUsage Usage the resulting texture needs to support;
@@ -463,6 +518,8 @@ namespace systems::leal::campello_gpu
          * numbers against its own already-open DRM fd. campello_gpu never
          * opens a DRM device file itself.
          *
+         * **Non-blocking.**
+         *
          * @return `DrmDeviceNode` with `valid == false` if
          *         `VK_EXT_physical_device_drm` isn't supported.
          */
@@ -476,6 +533,8 @@ namespace systems::leal::campello_gpu
          * Metal: `cvPixelBuffer`. Android/Vulkan: `androidHardwareBuffer`,
          * when `supportsAHardwareBufferImport()`. WebGPU: `webImageSource`.
          * Other combinations: false (DirectX 12 and Linux are planned).
+         *
+         * **Non-blocking.**
          */
         bool supportsExternalImage(ExternalImageType type) const;
 
@@ -489,6 +548,9 @@ namespace systems::leal::campello_gpu
          * while another thread records a frame; calls are serialized
          * internally. `target` must not be used by another thread meanwhile.
          * Inside a render loop, the encoder call is cheaper.
+         *
+         * **Blocking**: may wait for the GPU.
+         * `CommandEncoder::copyExternalImageToTexture()` doesn't.
          *
          * @param source  The image; see `ExternalImage`.
          * @param target  A 2D texture with `TextureUsage::renderTarget`, in an
@@ -506,6 +568,8 @@ namespace systems::leal::campello_gpu
          * `AHardwareBuffer`s (`copyAHardwareBufferToTexture()`), i.e. it has
          * `VK_ANDROID_external_memory_android_hardware_buffer` and sampler
          * YCbCr conversion.
+         *
+         * **Non-blocking.**
          */
         bool supportsAHardwareBufferImport() const;
 
@@ -532,6 +596,8 @@ namespace systems::leal::campello_gpu
          * calls are serialized internally. `target` is left in the layout for
          * sampling. It must not be drawn by another thread while this writes it.
          *
+         * **Non-blocking.**
+         *
          * @param source      The buffer; it must have been allocated with
          *                    `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE`.
          * @param target      A 2D texture with `TextureUsage::renderTarget`.
@@ -555,6 +621,8 @@ namespace systems::leal::campello_gpu
          * whoever reads the buffer (the compositor) is the caller's: wait for
          * the submission's fence before handing the buffer over.
          *
+         * **Non-blocking.**
+         *
          * @param buffer The buffer.
          * @param usage  `renderTarget`, optionally with `textureBinding`,
          *               `copySrc`, `copyDst`.
@@ -576,6 +644,8 @@ namespace systems::leal::campello_gpu
          * Exists only in Emscripten builds — a web-platform concept with no
          * equivalent on the native backends.
          *
+         * **Non-blocking.**
+         *
          * @return The device's `WGPUDevice`, as `void*`.
          */
         void *getNativeWGPUDevice();
@@ -592,6 +662,8 @@ namespace systems::leal::campello_gpu
          * campello_gpu adds its own reference: the caller still owns theirs
          * and releases it when done (`wgpuTextureRelease()`).
          *
+         * **Non-blocking.**
+         *
          * @param wgpuTexture A `WGPUTexture`, as `void*`.
          * @return A new `Texture`, or `nullptr` if `wgpuTexture` is null.
          */
@@ -600,6 +672,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Creates an uninitialised GPU buffer.
+         *
+         * **Non-blocking.**
          *
          * @param size  Byte size of the buffer.
          * @param usage Bitfield of `BufferUsage` flags (vertex, index, uniform, etc.).
@@ -612,6 +686,8 @@ namespace systems::leal::campello_gpu
          *
          * Equivalent to calling `createBuffer(size, usage)` followed by
          * `buffer->upload(0, size, data)`.
+         *
+         * **Non-blocking.**
          *
          * @param size  Byte size of the buffer.
          * @param usage Bitfield of `BufferUsage` flags.
@@ -627,6 +703,8 @@ namespace systems::leal::campello_gpu
          * - **Metal** — compiled `.metallib` (Metal Standard Library binary).
          * - **Vulkan** — SPIR-V binary.
          *
+         * **Non-blocking.**
+         *
          * @param buffer Pointer to the compiled shader binary.
          * @param size   Byte length of the binary.
          * @return A new `ShaderModule`, or `nullptr` on failure.
@@ -638,6 +716,8 @@ namespace systems::leal::campello_gpu
          *
          * This overload is intended for the WebGPU backend where shaders are
          * authored in WGSL. Other backends return `nullptr`.
+         *
+         * **Non-blocking.**
          *
          * @param wgslSource Null-terminated WGSL shader source string.
          * @return A new `ShaderModule`, or `nullptr` on failure.
@@ -652,6 +732,8 @@ namespace systems::leal::campello_gpu
          * into a single GPU object. Create pipelines at load time to avoid runtime
          * stalls.
          *
+         * **Blocking**: may wait for the shader compiler (often milliseconds). Create pipelines at load time.
+         *
          * @param descriptor Full description of the pipeline (see `RenderPipelineDescriptor`).
          * @return A new `RenderPipeline`, or `nullptr` on compilation failure.
          */
@@ -659,6 +741,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Creates a compute pipeline state object.
+         *
+         * **Blocking**: may wait for the shader compiler (often milliseconds). Create pipelines at load time.
          *
          * @param descriptor Full description of the pipeline (see `ComputePipelineDescriptor`).
          * @return A new `ComputePipeline`, or `nullptr` on compilation failure.
@@ -672,6 +756,8 @@ namespace systems::leal::campello_gpu
          * shader resource bindings. It is used as a template when creating `BindGroup`
          * objects and when building pipeline layouts.
          *
+         * **Non-blocking.**
+         *
          * @param descriptor Description of the binding slots.
          * @return A new `BindGroupLayout`, or `nullptr` on failure.
          */
@@ -679,6 +765,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Creates a bind group from a layout and a set of concrete resources.
+         *
+         * **Non-blocking.**
          *
          * @param descriptor Resources to bind and the layout they conform to.
          * @param persistent When true, the bind group is allocated from a
@@ -698,6 +786,8 @@ namespace systems::leal::campello_gpu
          * A pipeline layout defines the complete set of `BindGroupLayout` objects used
          * by a pipeline across all shader stages.
          *
+         * **Non-blocking.**
+         *
          * @param descriptor Bind group layouts that make up the pipeline layout.
          * @return A new `PipelineLayout`, or `nullptr` on failure.
          */
@@ -706,6 +796,8 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Creates an immutable sampler state object.
          *
+         * **Non-blocking.**
+         *
          * @param descriptor Filtering, wrap, LOD, and comparison configuration.
          * @return A new `Sampler`, or `nullptr` on failure.
          */
@@ -713,6 +805,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Creates a query set for occlusion or timestamp queries.
+         *
+         * **Non-blocking.**
          *
          * @param descriptor Type and number of query slots.
          * @return A new `QuerySet`, or `nullptr` on failure.
@@ -726,9 +820,39 @@ namespace systems::leal::campello_gpu
          * and copy commands, then call `finish()` to get the `CommandBuffer` and
          * `submit()` to execute it.
          *
+         * **Blocking**: may wait for the GPU to finish an earlier submit when
+         * too many are still running, and for the device's own window, if it has one.
+         * `tryCreateCommandEncoder()` never waits.
+         *
          * @return A new `CommandEncoder`, or `nullptr` on failure.
          */
         std::shared_ptr<CommandEncoder> createCommandEncoder();
+
+        /**
+         * @brief `createCommandEncoder()` for threads that must never wait.
+         *
+         * **Non-blocking.**
+         *
+         * @return A new `CommandEncoder`, or `nullptr` if `createCommandEncoder()`
+         *         would wait now (or fail): try again later.
+         */
+        std::shared_ptr<CommandEncoder> tryCreateCommandEncoder();
+
+        /**
+         * @brief Delivers the results of asynchronous functions that are ready.
+         *
+         * **Non-blocking.** `Buffer::downloadAsync()`, `Texture::downloadAsync()`
+         * and `CommandBuffer::getGPUExecutionTimeAsync()` call back from here and
+         * nowhere else, on the thread that calls it, on every backend. Call it
+         * regularly, e.g. once per frame.
+         *
+         * A callback may use the device, also to start another asynchronous
+         * function. Destroying the `Device` calls the callbacks still waiting
+         * with a failure (`false`, or a time of 0).
+         *
+         * @return The number of callbacks it called.
+         */
+        size_t processEvents();
 
         // ------------------------------------------------------------------
         // Ray tracing resource creation (requires Feature::raytracing)
@@ -743,6 +867,8 @@ namespace systems::leal::campello_gpu
          * a scratch buffer of at least `result->getBuildScratchSize()` bytes.
          *
          * Requires `Feature::raytracing` to be present in `getFeatures()`.
+         *
+         * **Non-blocking.**
          *
          * @param descriptor Geometry and build-hint configuration.
          * @return A new `AccelerationStructure` handle, or `nullptr` on failure.
@@ -759,6 +885,8 @@ namespace systems::leal::campello_gpu
          * the TLAS build executes on the GPU.
          *
          * Requires `Feature::raytracing` to be present in `getFeatures()`.
+         *
+         * **Non-blocking.**
          *
          * @param descriptor Instance list and build-hint configuration.
          * @return A new `AccelerationStructure` handle, or `nullptr` on failure.
@@ -777,6 +905,8 @@ namespace systems::leal::campello_gpu
          * result)`, which compacts. The result can be updated if `source` was
          * built with `allowUpdate`.
          *
+         * **Non-blocking.**
+         *
          * @param source A built, compactable acceleration structure.
          * @return The compacted acceleration structure (not yet filled), or
          *         `nullptr` when the compacted size isn't known yet or allocation fails.
@@ -793,6 +923,8 @@ namespace systems::leal::campello_gpu
          *
          * Requires `Feature::raytracing` to be present in `getFeatures()`.
          *
+         * **Blocking**: may wait for the shader compiler (often milliseconds). Create pipelines at load time.
+         *
          * @param descriptor Shaders, layout, and recursion-depth configuration.
          * @return A new `RayTracingPipeline`, or `nullptr` on compilation failure.
          */
@@ -804,6 +936,8 @@ namespace systems::leal::campello_gpu
          *
          * Metal: MetalFX's temporal scaler is available (macOS 13 / iOS 16
          * and later) and supports this GPU. Other backends: false.
+         *
+         * **Non-blocking.**
          */
         bool supportsTemporalUpscaler();
 
@@ -811,11 +945,15 @@ namespace systems::leal::campello_gpu
          * @brief The largest output / input size ratio, per axis, a
          * `TemporalUpscaler` accepts (Metal: MetalFX's, e.g. 2 or 3 by GPU;
          * 2 before macOS 14 / iOS 17). 0 where unsupported.
+         *
+         * **Non-blocking.**
          */
         float getTemporalUpscalerMaxScale();
 
         /**
          * @brief Creates a temporal upscaler (see `TemporalUpscaler`).
+         *
+         * **Blocking**: may wait for the shader compiler. Create it at load time.
          *
          * @return The upscaler, or `nullptr` where unsupported or the
          * descriptor's sizes / formats aren't accepted.
@@ -828,6 +966,8 @@ namespace systems::leal::campello_gpu
          * The GPU will begin executing the recorded commands asynchronously. The
          * `commandBuffer` object should be released after this call.
          *
+         * **Non-blocking.**
+         *
          * @param commandBuffer The command buffer obtained from `CommandEncoder::finish()`.
          */
         void submit(std::shared_ptr<CommandBuffer> commandBuffer);
@@ -835,9 +975,10 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Submit a command buffer and signal a fence when GPU work completes.
          *
-         * Unlike the single-argument overload, this does NOT block the calling
-         * thread. The CPU can continue immediately. Use @p signalFence->wait()
-         * later to synchronize before reusing frame resources.
+         * Use @p signalFence->isSignaled() or @p signalFence->wait() later to
+         * know when frame resources can be reused.
+         *
+         * **Non-blocking.**
          *
          * @param commandBuffer The command buffer to execute.
          * @param signalFence   Fence to signal after GPU completion.
@@ -862,6 +1003,8 @@ namespace systems::leal::campello_gpu
          * On Vulkan and DirectX the function is a no-op (those backends handle
          * swapchain presentation inside `submit()` already).
          *
+         * **Non-blocking.**
+         *
          * @param nativeDrawable  Platform drawable handle — on macOS/iOS this is
          *                        `(__bridge void*)id<CAMetalDrawable>`.
          *
@@ -880,6 +1023,8 @@ namespace systems::leal::campello_gpu
          *
          * Use one surface per window for multi-window apps. See `Surface` for
          * the per-frame protocol and the native handle each backend expects.
+         *
+         * **Blocking**: may wait for the window system.
          *
          * @param nativeWindow Backend-specific window/layer handle.
          * @param width        Initial width in physical pixels (0 = derive
@@ -903,14 +1048,18 @@ namespace systems::leal::campello_gpu
          * offscreen render pass and before presenting the result to the screen.
          *
          * This is a CPU-side wait: it does not stall other GPU work on unrelated
-         * queues, but it does block the calling thread until the GPU drains.
+         * queues.
          * Avoid calling it every frame on a performance-critical path; prefer
          * event-based synchronization when possible.
+         *
+         * **Blocking**: may wait for the GPU.
          */
         void waitForIdle();
 
         /**
          * @brief Create a binary fence in the unsignaled state.
+         *
+         * **Non-blocking.**
          */
         std::shared_ptr<Fence> createFence();
 
@@ -922,6 +1071,8 @@ namespace systems::leal::campello_gpu
          * @brief Creates a device on the system's default GPU adapter.
          *
          * Convenience wrapper that selects the primary adapter automatically.
+         *
+         * **Blocking**: may wait for the driver or the browser.
          *
          * @param pd Platform-specific surface/window handle, or `nullptr`.
          * @return A new `Device`, or `nullptr` if no suitable adapter is found.
@@ -940,6 +1091,8 @@ namespace systems::leal::campello_gpu
          * A CoreWindow swapchain isn't resized automatically, unlike an HWND
          * one: it stays at `width`x`height` and stretches to fill the window.
          *
+         * **Blocking**: may wait for the driver.
+         *
          * @param coreWindow The window as an `IUnknown*`, for example
          *        `winrt::get_unknown(window)`.
          * @param width  Swapchain width in pixels.
@@ -952,6 +1105,8 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Creates a device on a specific adapter.
          *
+         * **Blocking**: may wait for the driver or the browser.
+         *
          * @param adapter The adapter returned by `getAdapters()`.
          * @param pd      Platform-specific surface/window handle, or `nullptr`.
          * @return A new `Device`, or `nullptr` on failure.
@@ -961,6 +1116,8 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Enumerates all available physical GPU adapters on the system.
          *
+         * **Blocking**: may wait for the driver or the browser.
+         *
          * @return A vector of `Adapter` objects, one per physical GPU.
          *         Empty if no supported GPUs are found.
          */
@@ -968,6 +1125,9 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Returns the campello_gpu library version string.
+         *
+         * **Non-blocking.**
+         *
          * @return Version string in `MAJOR.MINOR.PATCH` format (e.g. `"0.3.1"`).
          */
         static std::string getEngineVersion();
@@ -978,6 +1138,8 @@ namespace systems::leal::campello_gpu
          * Only valid when the device was created with a window handle (`pd != nullptr`).
          * Call this once per frame before beginning a render pass that targets the
          * swapchain. The view is valid until the next `submit()` call.
+         *
+         * **Blocking**: may wait for the display.
          *
          * @return A `TextureView` for the current back buffer, or `nullptr` if no
          *         swapchain is present.
@@ -1003,6 +1165,8 @@ namespace systems::leal::campello_gpu
          * BGRA8 — a mismatched format there is legal separately but makes
          * every pipeline built against the swapchain format incompatible
          * with a render pass targeting the mismatched texture.
+         *
+         * **Non-blocking.**
          *
          * @return The swapchain's pixel format, or `PixelFormat::invalid`
          *         if this device has no swapchain (headless/offscreen-only).

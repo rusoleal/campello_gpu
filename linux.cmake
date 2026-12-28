@@ -43,7 +43,9 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/vulkan/acceleration_structure.cpp
     src/vulkan/ray_tracing_pipeline.cpp
     src/vulkan/ray_tracing_pass_encoder.cpp
+    src/common/wait_diagnostics.cpp
     src/vulkan/fence.cpp
+    src/vulkan/transfers.cpp
 )
 
 target_link_libraries(${PROJECT_NAME} Vulkan::Vulkan)

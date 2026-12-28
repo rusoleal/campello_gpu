@@ -514,8 +514,42 @@ namespace systems::leal::campello_gpu {
         void waitAcquireFence(int fd) {
             if (fd < 0) return;
             pollfd p{fd, POLLIN, 0};
-            while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+            if (poll(&p, 1, 0) == 0) {
+                detail::WaitScope wait("Device::copyExternalImageToTexture");
+                while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+            }
             close(fd);
+        }
+
+        // The same without waiting: the submission will. Takes the fd. False
+        // if it isn't signaled yet and the device can't wait for it.
+        bool waitAcquireFenceOnGpu(DeviceData *d, CommandEncoderHandle *e, int fd) {
+            if (fd < 0) return true;
+            pollfd p{fd, POLLIN, 0};
+            if (poll(&p, 1, 0) > 0) {
+                close(fd);
+                return true;
+            }
+            VkSemaphore semaphore = VK_NULL_HANDLE;
+            VkSemaphoreCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            if (d->pfnImportSemaphoreFd && vkCreateSemaphore(d->device, &info, nullptr, &semaphore) == VK_SUCCESS) {
+                VkImportSemaphoreFdInfoKHR import{};
+                import.sType      = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+                import.semaphore  = semaphore;
+                import.flags      = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+                import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                import.fd         = fd;
+                if (d->pfnImportSemaphoreFd(d->device, &import) == VK_SUCCESS) {  // owns the fd now
+                    e->waitSemaphores.push_back(semaphore);
+                    return true;
+                }
+                vkDestroySemaphore(d->device, semaphore, nullptr);
+            }
+            close(fd);
+            LOG_ERROR("copyExternalImageToTexture: the acquire fence isn't signaled yet and this device can't "
+                      "wait for it on the GPU; use the Device function, which blocks");
+            return false;
         }
 
         AhbConverter *readyConverter(DeviceData *d) {
@@ -614,6 +648,7 @@ namespace systems::leal::campello_gpu {
                 std::lock_guard<std::mutex> queueLock(d->gpu_mutex);  // the queue is shared
                 result = vkQueueSubmit(d->graphicsQueue, 1, &submit, c->fence);
             }
+            detail::WaitScope wait("Device::copyExternalImageToTexture");
             if (result == VK_SUCCESS) result = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, UINT64_MAX);
             vkDestroyFramebuffer(c->device, framebuffer, nullptr);
             if (result != VK_SUCCESS) {
@@ -656,7 +691,7 @@ namespace systems::leal::campello_gpu {
             if (source.acquireFenceFd >= 0) close(source.acquireFenceFd);
             return false;
         }
-        waitAcquireFence(source.acquireFenceFd);
+        if (!waitAcquireFenceOnGpu(d, e, source.acquireFenceFd)) return false;
         const VkFormat targetFormat = targetFormatOf(t);
         if (targetFormat == VK_FORMAT_UNDEFINED) return false;
         AhbConverter *c = readyConverter(d);
@@ -769,9 +804,6 @@ namespace systems::leal::campello_gpu {
         auto *t = new TextureHandle();
         t->device         = d->device;
         t->physicalDevice = d->physicalDevice;
-        t->commandPool    = d->uploadCommandPool;
-        t->graphicsQueue  = d->graphicsQueue;
-        t->buffer         = nullptr;  // no CPU staging path
         t->image          = image;
         t->imageMemory    = memory;
         t->defaultView    = view;

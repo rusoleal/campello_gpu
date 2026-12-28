@@ -2,12 +2,6 @@
 
 ## Bugs (breaking / incorrect behavior)
 
-- [ ] **[Vulkan/Android]** **`Readback.ShortLivedFilledBuffersKeepTheirOwnContents` fails on a
-      Galaxy Tab S7 FE (Adreno, found 2026-12-28)**: buffer 3 of 64 reads 0. A buffer made with
-      `createBuffer(size, usage, data)` and dropped right after its submit is freed while the GPU
-      may still copy from it: textures defer their destruction to the frame ring
-      (`pendingTextureDestroys`), buffers don't. Fails the same way before and after 0.48.2.
-
 - [x] **[Windows/DirectX]** **v0.24.0's MSAA feature (`RenderPipelineDescriptor::sampleCount`,
       `ColorAttachment::resolveTarget`, commit `2d5732c`) was completely unimplemented on
       DirectX** — that commit's own title said `feat(metal,vulkan)`; no `src/directx/*` file had

@@ -161,7 +161,7 @@ static MTL::VertexFormat toMTLVertexFormat(ComponentType comp, AccessorType acc,
 Device::Device(void *pd) {
     auto *deviceData = new MetalDeviceData();
     deviceData->device       = static_cast<MTL::Device *>(pd);
-    deviceData->commandQueue = deviceData->device->newCommandQueue();
+    deviceData->commandQueue = deviceData->device->newCommandQueue(MetalPacing::kQueueLimit);
     native = deviceData;
 
     auto *dev = deviceData->device;
@@ -198,6 +198,7 @@ Device::Device(void *pd) {
 Device::~Device() {
     if (native != nullptr) {
         auto *deviceData = static_cast<MetalDeviceData *>(native);
+        deviceData->events.cancel();
         destroyMetalExternalImageConverter(deviceData);
         if (deviceData->timestampQueryBuffer) deviceData->timestampQueryBuffer->release();
         if (deviceData->commandQueue) deviceData->commandQueue->release();
@@ -714,7 +715,10 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage) {
         // Retry if another thread updated the peak
     }
     
-    auto handle = new MetalBufferHandle{pBuffer, allocatedSize, deviceData};
+    auto handle = new MetalBufferHandle(pBuffer, allocatedSize, deviceData);
+    const int copyUses = static_cast<int>(BufferUsage::mapRead) | static_cast<int>(BufferUsage::copyDst) |
+                         static_cast<int>(BufferUsage::copySrc) | static_cast<int>(BufferUsage::queryResolve);
+    handle->onlyCopies = (u & static_cast<int>(BufferUsage::mapRead)) && !(u & ~copyUses);
     return std::shared_ptr<Buffer>(new Buffer(handle));
 }
 
@@ -787,6 +791,7 @@ MTL::Function* newSpecializedFunction(MTL::Library* library, const std::string& 
 }  // namespace
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelineDescriptor &descriptor) {
+    detail::WaitScope wait("Device::createRenderPipeline");  // for the shader compiler
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;
     auto *pipelineDesc = MTL::RenderPipelineDescriptor::alloc()->init();
@@ -954,6 +959,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
 }
 
 std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipelineDescriptor &descriptor) {
+    detail::WaitScope wait("Device::createComputePipeline");  // for the shader compiler
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;
     if (!descriptor.compute.module) return nullptr;
@@ -1069,15 +1075,45 @@ std::shared_ptr<QuerySet> Device::createQuerySet(const QuerySetDescriptor &descr
 }
 
 std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
+    return newCommandEncoder(true);
+}
+
+std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
+    return newCommandEncoder(false);
+}
+
+size_t Device::processEvents() {
+    MetalAutoreleasePool pool;
+    return static_cast<MetalDeviceData *>(native)->events.process();
+}
+
+std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     MetalAutoreleasePool pool;
     auto *deviceData = static_cast<MetalDeviceData *>(native);
+    {
+        MetalPacing &pacing = *deviceData->pacing;
+        std::unique_lock<std::mutex> lock(pacing.mutex);
+        auto room = [&] { return pacing.unfinished < MetalPacing::kMaxUnfinished; };
+        if (!room()) {
+            if (!mayWait) return nullptr;
+            detail::WaitScope wait("Device::createCommandEncoder");
+            pacing.cv.wait(lock, room);
+        }
+    }
     auto *cmdBuffer  = deviceData->commandQueue->commandBuffer();
     if (!cmdBuffer) return nullptr;
     cmdBuffer->retain();
-    return std::shared_ptr<CommandEncoder>(new CommandEncoder(cmdBuffer));
+    auto encoder = std::shared_ptr<CommandEncoder>(new CommandEncoder(cmdBuffer));
+    encoder->device = deviceData;
+    return encoder;
 }
 
 void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer) {
+    submit(std::move(commandBuffer), nullptr);
+}
+
+void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
+                    std::shared_ptr<Fence> signalFence) {
     MetalAutoreleasePool pool;
     auto *deviceData = static_cast<MetalDeviceData *>(native);
     auto *cmdBuf     = static_cast<MTL::CommandBuffer *>(commandBuffer->native);
@@ -1104,26 +1140,6 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer) {
         }
     }
 
-    cmdBuf->commit();
-    deviceData->commandsSubmitted++;
-}
-
-void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
-                    std::shared_ptr<Fence> signalFence) {
-    MetalAutoreleasePool pool;
-    auto *deviceData = static_cast<MetalDeviceData *>(native);
-    auto *cmdBuf     = static_cast<MTL::CommandBuffer *>(commandBuffer->native);
-
-    {
-        std::lock_guard<std::mutex> lock(deviceData->pendingPresentDrawableMutex);
-        if (deviceData->pendingPresentDrawable) {
-            auto *drawable = static_cast<MTL::Drawable *>(deviceData->pendingPresentDrawable);
-            cmdBuf->presentDrawable(drawable);
-            drawable->release();
-            deviceData->pendingPresentDrawable = nullptr;
-        }
-    }
-
     // Reset the fence before submitting so wait() blocks until *this*
     // submission completes, mirroring the Vulkan backend's vkResetFences
     // call. Without this, a freshly created (or previously-signaled,
@@ -1135,7 +1151,12 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     }
 
     // Capture shared_ptr so the fence stays alive until the GPU finishes.
-    cmdBuf->addCompletedHandler([signalFence](MTL::CommandBuffer* buf) {
+    {
+        std::lock_guard<std::mutex> lock(deviceData->pacing->mutex);
+        ++deviceData->pacing->unfinished;
+    }
+    cmdBuf->addCompletedHandler([signalFence, pacing = deviceData->pacing](MTL::CommandBuffer* buf) {
+        pacing->finished();
         if (!signalFence) return;
         auto *fenceData = static_cast<MetalFenceData *>(signalFence->native);
         if (!fenceData) return;
@@ -1159,7 +1180,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         fenceData->signal();
     });
 
-    cmdBuf->commit();
+    deviceData->commit(cmdBuf);
     deviceData->commandsSubmitted++;
 }
 
@@ -1197,8 +1218,8 @@ void Device::waitForIdle() {
     MTL::CommandBuffer *sentinel = deviceData->commandQueue->commandBuffer();
     if (sentinel) {
         sentinel->retain();
-        sentinel->commit();
-        sentinel->waitUntilCompleted();
+        deviceData->commit(sentinel);
+        waitUntilFinished(sentinel, "Device::waitForIdle");
         sentinel->release();
     }
 }
@@ -1327,6 +1348,7 @@ std::shared_ptr<AccelerationStructure> Device::createCompactedAccelerationStruct
 std::shared_ptr<RayTracingPipeline> Device::createRayTracingPipeline(
     const RayTracingPipelineDescriptor &descriptor)
 {
+    detail::WaitScope wait("Device::createRayTracingPipeline");  // for the shader compiler
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;
     if (!dev->supportsRaytracing()) return nullptr;

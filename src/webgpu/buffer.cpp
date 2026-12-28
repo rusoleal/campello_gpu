@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cstring>
-#include <vector>
 #include <campello_gpu/buffer.hpp>
 #include "buffer_handle.hpp"
 #include "common.hpp"
@@ -28,176 +27,177 @@ uint64_t Buffer::getLength() {
     return handle->size;
 }
 
-// WebGPU alignment rules: queue writes and buffer copies need 4-byte offsets
-// and sizes; mapAsync needs an 8-byte offset and a 4-byte size. The helpers
-// below widen a range to those rules (clamped to the buffer) and the callers
-// copy out / in just the bytes that were asked for.
-static uint64_t alignDown(uint64_t v, uint64_t a) { return v - v % a; }
-static uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+// WebGPU's queue writes and buffer copies need 4-byte offsets and sizes; the
+// functions below widen a range to whole words. Allocations are whole words
+// (createBuffer()).
+static uint64_t alignDown(uint64_t v) { return v & ~uint64_t(3); }
+static uint64_t alignUp(uint64_t v) { return (v + 3) & ~uint64_t(3); }
 
-struct ByteRange {
-    uint64_t offset = 0;
-    uint64_t size = 0;
-};
+// Replaces the bits of the buffer's word at `offset` that `mask` selects, on
+// the GPU: reading the word here first would wait for it.
+static bool patchWord(BufferHandle* handle, uint64_t offset, uint32_t value, uint32_t mask) {
+    WebGPUDeviceData* d = handle->deviceData;
+    if (!d->patchPipeline) {
+        WGPUShaderSourceWGSL wgsl{};
+        wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wgsl.code = {"@group(0) @binding(0) var<storage, read_write> w : array<u32, 3>;"
+                     "@compute @workgroup_size(1) fn main() { w[0] = (w[0] & ~w[2]) | w[1]; }", WGPU_STRLEN};
+        WGPUShaderModuleDescriptor moduleDesc{};
+        moduleDesc.nextInChain = &wgsl.chain;
+        WGPUShaderModule module = wgpuDeviceCreateShaderModule(d->device, &moduleDesc);
+        WGPUComputePipelineDescriptor desc{};
+        desc.compute.module = module;
+        desc.compute.entryPoint = {"main", WGPU_STRLEN};
+        d->patchPipeline = wgpuDeviceCreateComputePipeline(d->device, &desc);
+        wgpuShaderModuleRelease(module);
+        if (!d->patchPipeline) return false;
+    }
+    WGPUBufferDescriptor bufDesc{};
+    bufDesc.size = 12;
+    bufDesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer words = wgpuDeviceCreateBuffer(d->device, &bufDesc);
+    if (!words) return false;
+    const uint32_t patch[2] = {value & mask, mask};
+    wgpuQueueWriteBuffer(d->queue, words, 4, patch, sizeof(patch));
 
-static ByteRange widenRange(uint64_t offset, uint64_t length, uint64_t offsetAlign,
-                            uint64_t bufferSize) {
-    ByteRange r;
-    r.offset = alignDown(offset, offsetAlign);
-    r.size = std::min(alignUp(offset + length, 4), bufferSize) - r.offset;
-    return r;
-}
+    WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(d->patchPipeline, 0);
+    WGPUBindGroupEntry entry{};
+    entry.buffer = words;
+    entry.size = 12;
+    WGPUBindGroupDescriptor groupDesc{};
+    groupDesc.layout = layout;
+    groupDesc.entryCount = 1;
+    groupDesc.entries = &entry;
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(d->device, &groupDesc);
 
-static bool mapBlocking(WGPUBuffer buffer, WGPUMapMode mode, const ByteRange& range) {
-    WGPUAsyncResult result;
-    wgpuBufferMapAsync(buffer, mode, static_cast<size_t>(range.offset), static_cast<size_t>(range.size),
-                       makeCallbackInfo<WGPUBufferMapCallbackInfo>(&result));
-    waitForAsync(result);
-    return result.status == static_cast<int>(WGPUMapAsyncStatus_Success);
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(d->device, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, handle->buffer, offset, words, 0, 4);
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, nullptr);
+    wgpuComputePassEncoderSetPipeline(pass, d->patchPipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, words, 0, handle->buffer, offset, 4);
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+    wgpuCommandEncoderRelease(encoder);
+    wgpuQueueSubmit(d->queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    wgpuBindGroupRelease(group);
+    wgpuBindGroupLayoutRelease(layout);
+    wgpuBufferDestroy(words);  // once the submitted work is done with it
+    wgpuBufferRelease(words);
+    return true;
 }
 
 bool Buffer::upload(uint64_t offset, uint64_t length, void* data) {
     auto* handle = static_cast<BufferHandle*>(native);
     if (!handle->deviceData || !handle->deviceData->queue) return false;
-    if (offset + length > handle->size) return false;
+    if (offset > handle->size || length > handle->size - offset) return false;
     if (length == 0) return true;
 
-    // MapWrite buffers can't take CopyDst, so they're written through a map.
-    if (handle->usage & WGPUBufferUsage_MapWrite) {
-        ByteRange range = widenRange(offset, length, 8, handle->allocatedSize);
-        if (!mapBlocking(handle->buffer, WGPUMapMode_Write, range)) return false;
-        auto* mapped = static_cast<uint8_t*>(
-            wgpuBufferGetMappedRange(handle->buffer, static_cast<size_t>(range.offset),
-                                     static_cast<size_t>(range.size)));
-        if (mapped) memcpy(mapped + (offset - range.offset), data, static_cast<size_t>(length));
-        wgpuBufferUnmap(handle->buffer);
-        return mapped != nullptr;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    const uint64_t end = offset + length;
+    // The last word's bytes past getLength() have no content: written as zeros.
+    const bool toTheEnd = end == handle->size;
+    uint64_t at = offset;
+    while (at < end) {
+        const uint64_t word = alignDown(at);
+        const uint64_t wholeWords = alignDown(end - at);
+        if (at == word && wholeWords > 0) {
+            wgpuQueueWriteBuffer(handle->deviceData->queue, handle->buffer, at, bytes + (at - offset),
+                                 static_cast<size_t>(wholeWords));
+            at += wholeWords;
+            continue;
+        }
+        // Part of a word: its other bytes stay as they are.
+        uint32_t value = 0, mask = 0;
+        const uint64_t stop = std::min(end, word + 4);
+        for (uint64_t i = at; i < stop; ++i) {
+            const uint32_t shift = static_cast<uint32_t>(i - word) * 8;
+            value |= static_cast<uint32_t>(bytes[i - offset]) << shift;
+            mask |= 0xffu << shift;
+        }
+        if (at == word && toTheEnd) {
+            wgpuQueueWriteBuffer(handle->deviceData->queue, handle->buffer, word, &value, 4);
+        } else if (!patchWord(handle, word, value, mask)) {
+            return false;
+        }
+        at = stop;
     }
-
-    if (offset % 4 == 0 && length % 4 == 0) {
-        wgpuQueueWriteBuffer(handle->deviceData->queue, handle->buffer, offset, data,
-                             static_cast<size_t>(length));
-        return true;
-    }
-
-    // Unaligned write: read the surrounding 4-byte-aligned range, patch it,
-    // and write it back so neighbouring bytes are preserved.
-    uint64_t writeOffset = alignDown(offset, 4);
-    uint64_t writeEnd = alignUp(offset + length, 4);
-    if (writeEnd > handle->allocatedSize) return false;  // allocations are whole words (createBuffer)
-    std::vector<uint8_t> staging(static_cast<size_t>(writeEnd - writeOffset), 0);
-    // Read back the bytes being preserved, up to the buffer's logical end
-    // (the padding of the last word, past getLength(), has no content).
-    const uint64_t readEnd = std::min(writeEnd, handle->size);
-    if (readEnd > writeOffset && !download(writeOffset, readEnd - writeOffset, staging.data())) return false;
-    memcpy(staging.data() + (offset - writeOffset), data, static_cast<size_t>(length));
-    wgpuQueueWriteBuffer(handle->deviceData->queue, handle->buffer, writeOffset, staging.data(),
-                         staging.size());
     return true;
 }
 
-// Copies `range` of the buffer into a new MapRead buffer and submits the copy.
-// Returns the readback buffer (nullptr on failure).
-static WGPUBuffer submitReadbackCopy(BufferHandle* handle, const ByteRange& range) {
-    WGPUBufferDescriptor bufDesc{};
-    bufDesc.size = range.size;
-    bufDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    WGPUBuffer readback = wgpuDeviceCreateBuffer(handle->deviceData->device, &bufDesc);
-    if (!readback) return nullptr;
-
-    WGPUCommandEncoderDescriptor encDesc{};
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(handle->deviceData->device, &encDesc);
-    wgpuCommandEncoderCopyBufferToBuffer(encoder, handle->buffer, range.offset, readback, 0, range.size);
-
-    WGPUCommandBufferDescriptor cmdDesc{};
-    WGPUCommandBuffer cmdBuffer = wgpuCommandEncoderFinish(encoder, &cmdDesc);
-    wgpuCommandEncoderRelease(encoder);
-
-    wgpuQueueSubmit(handle->deviceData->queue, 1, &cmdBuffer);
-    wgpuCommandBufferRelease(cmdBuffer);
-    return readback;
-}
-
-// How a download reads its bytes: a MapRead buffer is mapped directly (it
-// can't be a copy source); anything else is copied into a readback buffer.
-struct DownloadPlan {
-    WGPUBuffer mapped = nullptr;   // the buffer that gets mapped
-    bool ownsMapped = false;       // true for a temporary readback buffer
-    ByteRange mapRange;            // range passed to mapAsync
-    uint64_t skip = 0;             // bytes to skip at the start of the mapped range
+// A copy of the buffer's range, being mapped.
+struct BufferReadback {
+    WGPUBuffer buffer = nullptr;  // null on failure
+    uint64_t size = 0;
+    uint64_t skip = 0;    // bytes before the range asked for
     uint64_t length = 0;
+    std::shared_ptr<PendingMap> map;
+
+    // Copies the bytes out and releases the copy.
+    bool finish(bool ok, void* data) const {
+        if (!buffer) return false;
+        ok = ok && map->ok();
+        if (ok) {
+            const auto* mapped = static_cast<const uint8_t*>(
+                wgpuBufferGetConstMappedRange(buffer, 0, static_cast<size_t>(size)));
+            if (mapped) memcpy(data, mapped + skip, static_cast<size_t>(length));
+            ok = mapped != nullptr;
+            wgpuBufferUnmap(buffer);
+        }
+        wgpuBufferRelease(buffer);
+        return ok;
+    }
 };
 
-static bool planDownload(BufferHandle* handle, uint64_t offset, uint64_t length, DownloadPlan& plan) {
-    plan.length = length;
-    if (handle->usage & WGPUBufferUsage_MapRead) {
-        plan.mapped = handle->buffer;
-        plan.mapRange = widenRange(offset, length, 8, handle->allocatedSize);
-        plan.skip = offset - plan.mapRange.offset;
-        return true;
-    }
-    ByteRange copyRange = widenRange(offset, length, 4, handle->allocatedSize);
-    plan.mapped = submitReadbackCopy(handle, copyRange);
-    plan.ownsMapped = true;
-    plan.mapRange = { 0, copyRange.size };
-    plan.skip = offset - copyRange.offset;
-    return plan.mapped != nullptr;
+static BufferReadback startRead(BufferHandle* handle, uint64_t offset, uint64_t length) {
+    BufferReadback r;
+    WebGPUDeviceData* d = handle->deviceData;
+    const uint64_t from = alignDown(offset);
+    r.size = alignUp(offset + length) - from;
+    r.skip = offset - from;
+    r.length = length;
+    WGPUBufferDescriptor bufDesc{};
+    bufDesc.size = r.size;
+    bufDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    r.buffer = wgpuDeviceCreateBuffer(d->device, &bufDesc);
+    if (!r.buffer) return r;
+
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(d->device, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, handle->buffer, from, r.buffer, 0, r.size);
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+    wgpuCommandEncoderRelease(encoder);
+    wgpuQueueSubmit(d->queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    r.map = startMapRead(r.buffer, r.size);
+    return r;
 }
 
-static bool finishDownload(const DownloadPlan& plan, bool mapOk, void* data) {
-    bool ok = false;
-    if (mapOk) {
-        const auto* mapped = static_cast<const uint8_t*>(
-            wgpuBufferGetConstMappedRange(plan.mapped, static_cast<size_t>(plan.mapRange.offset),
-                                          static_cast<size_t>(plan.mapRange.size)));
-        if (mapped) {
-            memcpy(data, mapped + plan.skip, static_cast<size_t>(plan.length));
-            ok = true;
-        }
-        wgpuBufferUnmap(plan.mapped);
-    }
-    if (plan.ownsMapped) wgpuBufferRelease(plan.mapped);
-    return ok;
+static bool canRead(BufferHandle* handle, uint64_t offset, uint64_t length, void* data) {
+    return data && offset <= handle->size && length <= handle->size - offset;
 }
 
 bool Buffer::download(uint64_t offset, uint64_t length, void* data) {
     auto* handle = static_cast<BufferHandle*>(native);
-    if (!handle->deviceData || !handle->deviceData->device || !handle->deviceData->queue) return false;
-    if (offset + length > handle->size) return false;
+    if (!canRead(handle, offset, length, data)) return false;
     if (length == 0) return true;
-
-    DownloadPlan plan;
-    if (!planDownload(handle, offset, length, plan)) return false;
-
-    // mapAsync resolves once the GPU has finished any work using the buffer.
-    bool mapOk = mapBlocking(plan.mapped, WGPUMapMode_Read, plan.mapRange);
-    return finishDownload(plan, mapOk, data);
+    // The map resolves once the GPU has finished the copy.
+    BufferReadback r = startRead(handle, offset, length);
+    if (r.map) waitForAsync(r.map->result, "Buffer::download");
+    return r.finish(true, data);
 }
 
 void Buffer::downloadAsync(uint64_t offset, uint64_t length, void* data,
                            std::function<void(bool)> callback) {
     auto* handle = static_cast<BufferHandle*>(native);
-    if (!handle->deviceData || !handle->deviceData->device || !handle->deviceData->queue ||
-        offset + length > handle->size) {
-        callback(false);
-        return;
-    }
-    if (length == 0) {
-        callback(true);
-        return;
-    }
-
-    DownloadPlan plan;
-    if (!planDownload(handle, offset, length, plan)) {
-        callback(false);
-        return;
-    }
-
-    auto* result = newAsyncResult([plan, data, callback = std::move(callback)](WGPUAsyncResult& r) {
-        bool mapOk = r.status == static_cast<int>(WGPUMapAsyncStatus_Success);
-        callback(finishDownload(plan, mapOk, data));
-    });
-    wgpuBufferMapAsync(plan.mapped, WGPUMapMode_Read, static_cast<size_t>(plan.mapRange.offset),
-                       static_cast<size_t>(plan.mapRange.size),
-                       makeCallbackInfo<WGPUBufferMapCallbackInfo>(result));
+    const bool valid = canRead(handle, offset, length, data);
+    BufferReadback r;
+    if (valid && length > 0) r = startRead(handle, offset, length);
+    handle->deviceData->events.add([map = r.map] { return !map || map->result.done; },
+                                   [r, data, valid, length, callback = std::move(callback)](bool ok) {
+                                       ok = length == 0 ? ok && valid : r.finish(ok, data);
+                                       if (callback) callback(ok);
+                                   });
 }

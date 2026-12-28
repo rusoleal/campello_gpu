@@ -95,7 +95,8 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     }
     // Private (GPU-written textures, see Device::createTexture()): the CPU
     // can't write it, so the data goes through a shared staging buffer and a
-    // blit, finished before returning like replaceRegion.
+    // blit. The command buffer keeps the
+    // staging buffer until it's done, and later work on the queue sees the result.
     if (!handle->deviceData || !handle->deviceData->commandQueue) return false;
     auto *staging = tex->device()->newBuffer(data, length, MTL::ResourceStorageModeShared);
     if (!staging) return false;
@@ -108,39 +109,36 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     blit->copyFromBuffer(staging, 0, bytesPerRow, bytesPerImage, MTL::Size::Make(w, h, d), tex, 0, 0,
                          MTL::Origin::Make(0, 0, 0));
     blit->endEncoding();
-    cmdBuffer->commit();
-    cmdBuffer->waitUntilCompleted();
+    handle->deviceData->commit(cmdBuffer);
     staging->release();
     return true;
 }
 
-bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length) {
-    if (!native || !data || length == 0) return false;
-    MetalAutoreleasePool pool;
-    auto handle = (MetalTextureHandle *)native;
-    if (!handle->deviceData) return false;
+// Commits the copy into `readback`. Null on failure.
+static MetalCommands startRead(MetalTextureHandle *handle, uint32_t mipLevel, uint32_t arrayLayer, uint64_t length,
+                               NS::SharedPtr<MTL::Buffer> &readback) {
     auto *tex = handle->texture;
-    auto *commandQueue = handle->deviceData->commandQueue;
-    if (!commandQueue) return false;
+    auto *commandQueue = handle->deviceData ? handle->deviceData->commandQueue : nullptr;
+    if (!commandQueue) return {};
 
     // Create a readback buffer
     auto *device = tex->device();
-    if (!device) return false;
+    if (!device) return {};
     auto *readbackBuf = device->newBuffer(length, MTL::ResourceStorageModeShared);
-    if (!readbackBuf) return false;
+    if (!readbackBuf) return {};
 
     // Create a command buffer
     auto *cmdBuffer = commandQueue->commandBuffer();
     if (!cmdBuffer) {
         readbackBuf->release();
-        return false;
+        return {};
     }
 
     // Create a blit encoder
     auto *blitEncoder = cmdBuffer->blitCommandEncoder();
     if (!blitEncoder) {
         readbackBuf->release();
-        return false;
+        return {};
     }
 
     // Calculate region size for the mip level
@@ -164,20 +162,36 @@ bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint6
     // aborts on synchronizeResource: for non-managed resources.
     blitEncoder->endEncoding();
 
-    // Commit and wait
-    cmdBuffer->commit();
-    cmdBuffer->waitUntilCompleted();
+    handle->deviceData->commit(cmdBuffer);
+    readback = NS::TransferPtr(readbackBuf);
+    return NS::RetainPtr(cmdBuffer);
+}
 
-    // Copy data from buffer
-    memcpy(data, readbackBuf->contents(), length);
-
-    readbackBuf->release();
+bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length) {
+    if (!native || !data || length == 0) return false;
+    MetalAutoreleasePool pool;
+    NS::SharedPtr<MTL::Buffer> readback;
+    MetalCommands commands = startRead((MetalTextureHandle *)native, mipLevel, arrayLayer, length, readback);
+    if (!commands) return false;
+    waitUntilFinished(commands.get(), "Texture::download");
+    memcpy(data, readback->contents(), length);
     return true;
 }
 
 void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, uint64_t length,
                             std::function<void(bool)> callback) {
-    callback(download(mipLevel, arrayLayer, data, length));
+    MetalAutoreleasePool pool;
+    auto handle = (MetalTextureHandle *)native;
+    NS::SharedPtr<MTL::Buffer> readback;
+    MetalCommands commands;
+    if (data && length > 0) commands = startRead(handle, mipLevel, arrayLayer, length, readback);
+    handle->deviceData->events.add(
+        [commands] { return isFinished(commands.get()); },
+        [readback, length, data, callback = std::move(callback)](bool ok) {
+            ok = ok && readback;
+            if (ok) memcpy(data, readback->contents(), length);
+            if (callback) callback(ok);
+        });
 }
 
 std::shared_ptr<TextureView> Texture::createView(

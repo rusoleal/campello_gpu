@@ -30,6 +30,7 @@ add_library(${PROJECT_NAME} STATIC
     src/webgpu/acceleration_structure.cpp
     src/webgpu/ray_tracing_pipeline.cpp
     src/webgpu/ray_tracing_pass_encoder.cpp
+    src/common/wait_diagnostics.cpp
     src/webgpu/fence.cpp
     src/webgpu/external_image.cpp
     src/webgpu/push_constants.cpp

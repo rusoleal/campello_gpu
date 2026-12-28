@@ -58,6 +58,7 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
     set(INTEGRATION_TEST_SOURCES
         platform/test_device.cpp
         platform/test_buffer.cpp
+        platform/test_blocking.cpp
         platform/test_texture.cpp
         platform/test_texture_view.cpp
         platform/test_command_encoder.cpp

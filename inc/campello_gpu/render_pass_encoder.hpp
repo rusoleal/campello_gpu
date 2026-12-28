@@ -43,12 +43,16 @@ namespace systems::leal::campello_gpu
          * Primitives drawn after this call until `endOcclusionQuery()` contribute to
          * the sample count recorded in `queryIndex` of the pass's occlusion query set.
          *
+         * **Non-blocking.**
+         *
          * @param queryIndex Slot index in the `QuerySet` to write into.
          */
         void beginOcclusionQuery(uint32_t queryIndex);
 
         /**
          * @brief Issues a non-indexed draw call.
+         *
+         * **Non-blocking.**
          *
          * @param vertexCount   Number of vertices to draw per instance.
          * @param instanceCount Number of instances to draw (default: 1).
@@ -60,6 +64,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Issues an indexed draw call using the currently bound index buffer.
+         *
+         * **Non-blocking.**
          *
          * @param indexCount    Number of indices to read per instance.
          * @param instanceCount Number of instances to draw (default: 1).
@@ -76,6 +82,8 @@ namespace systems::leal::campello_gpu
          *
          * The GPU reads draw arguments from `indirectBuffer` at `indirectOffset`.
          *
+         * **Non-blocking.**
+         *
          * @param indirectBuffer Buffer containing the draw arguments.
          * @param indirectOffset Byte offset within the buffer to the argument struct.
          */
@@ -87,6 +95,8 @@ namespace systems::leal::campello_gpu
          * Uses the currently bound index buffer. The GPU reads arguments from
          * `indirectBuffer` at `indirectOffset`.
          *
+         * **Non-blocking.**
+         *
          * @param indirectBuffer Buffer containing the indexed draw arguments.
          * @param indirectOffset Byte offset within the buffer to the argument struct.
          */
@@ -97,14 +107,22 @@ namespace systems::leal::campello_gpu
          *
          * Must be called exactly once after all draw commands have been recorded.
          * After this call the encoder must not be used again.
+         *
+         * **Non-blocking.**
          */
         void end();
 
-        /** @brief Ends the current occlusion query started by `beginOcclusionQuery()`. */
+        /**
+         * @brief Ends the current occlusion query started by `beginOcclusionQuery()`.
+         *
+         * **Non-blocking.**
+         */
         void endOcclusionQuery();
 
         /**
          * @brief Binds an index buffer for subsequent indexed draw calls.
+         *
+         * **Non-blocking.**
          *
          * @param buffer      Buffer containing index data.
          * @param indexFormat Element type: `IndexFormat::uint16` or `IndexFormat::uint32`.
@@ -120,6 +138,8 @@ namespace systems::leal::campello_gpu
          * On Metal, iterates the group's entries and binds each resource directly on
          * the encoder (textures and samplers to both vertex and fragment stages,
          * buffers to both stages).
+         *
+         * **Non-blocking.**
          *
          * @param index                  Binding group index in the pipeline layout.
          * @param bindGroup              The resource group to bind.
@@ -162,6 +182,8 @@ namespace systems::leal::campello_gpu
          * D3D12's separate small-constant-data paths — see
          * `PushConstantRange`'s doc comment.
          *
+         * **Non-blocking.**
+         *
          * @param stages Which shader stage(s) will read this data.
          * @param offset Byte offset within the pipeline layout's combined push-constant block.
          * @param size   Byte size of `data` to copy in.
@@ -175,12 +197,16 @@ namespace systems::leal::campello_gpu
          * Must be called before any draw call. The pipeline encodes the shaders,
          * vertex layout, blend state, and output formats used for rendering.
          *
+         * **Non-blocking.**
+         *
          * @param pipeline The compiled render pipeline to use.
          */
         void setPipeline(std::shared_ptr<RenderPipeline> pipeline);
 
         /**
          * @brief Sets the scissor rectangle, clipping all rasterization outside it.
+         *
+         * **Non-blocking.**
          *
          * @param x      Left edge of the scissor rect in pixels.
          * @param y      Top edge of the scissor rect in pixels.
@@ -192,12 +218,16 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Sets the stencil reference value used in stencil comparison operations.
          *
+         * **Non-blocking.**
+         *
          * @param reference The reference value compared against the stencil buffer.
          */
         void setStencilReference(uint32_t reference);
 
         /**
          * @brief Binds a vertex buffer to the given slot.
+         *
+         * **Non-blocking.**
          *
          * @param slot   Vertex buffer slot index (matches the layout in the pipeline).
          * @param buffer The buffer containing vertex data.
@@ -209,6 +239,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Sets the viewport transform applied to clip-space coordinates.
+         *
+         * **Non-blocking.**
          *
          * @param x        Left edge of the viewport in pixels.
          * @param y        Top edge of the viewport in pixels.

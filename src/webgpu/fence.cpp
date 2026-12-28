@@ -1,5 +1,6 @@
 #include <campello_gpu/fence.hpp>
 #include "fence_handle.hpp"
+#include "common.hpp"
 #include <emscripten.h>
 
 using namespace systems::leal::campello_gpu;
@@ -15,6 +16,9 @@ Fence::~Fence() {
 
 bool Fence::wait(uint64_t timeoutNs) {
     auto* handle = static_cast<FenceHandle*>(native);
+    if (handle->state->signaled.load()) return true;
+    if (timeoutNs == 0) return false;
+    detail::WaitScope wait("Fence::wait");
     // The queue's done callback comes from the browser's event loop: yield
     // to it (ASYNCIFY) until then or the timeout.
     const double start = emscripten_get_now();

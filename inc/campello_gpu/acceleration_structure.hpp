@@ -54,6 +54,8 @@ namespace systems::leal::campello_gpu {
          * `BufferUsage::storage`) and pass it to
          * `CommandEncoder::buildAccelerationStructure()`.
          *
+         * **Non-blocking.**
+         *
          * @return Required scratch size in bytes.
          */
         uint64_t getBuildScratchSize() const;
@@ -64,6 +66,8 @@ namespace systems::leal::campello_gpu {
          * Only valid if the AS was created with
          * `AccelerationStructureBuildFlag::allowUpdate`. The update scratch size is
          * typically smaller than the full build scratch size.
+         *
+         * **Non-blocking.**
          *
          * @return Required update-scratch size in bytes.
          */
@@ -79,6 +83,9 @@ namespace systems::leal::campello_gpu {
          * command buffer (e.g. `Device::waitForIdle()` or a fence) first.
          *
          * **Compaction workflow:**
+         *
+         * **Non-blocking.**
+         *
          * @code
          * desc.buildFlags = AccelerationStructureBuildFlag::allowCompaction;
          * auto blas = device->createBottomLevelAccelerationStructure(desc);

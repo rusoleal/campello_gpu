@@ -32,6 +32,10 @@ uint64_t Buffer::getLength() {
 bool Buffer::upload(uint64_t offset, uint64_t size, void *data) {
     MetalAutoreleasePool pool;
     auto handle = (MetalBufferHandle *)native;
+    const uint64_t length = handle->buffer->length();
+    if (offset > length || size > length - offset) return false;
+    if (size == 0) return true;
+    if (!data) return false;
     uint8_t *dst = (uint8_t *)(handle->buffer->contents());
     memcpy(dst+offset,data, size);
 
@@ -42,46 +46,52 @@ bool Buffer::upload(uint64_t offset, uint64_t size, void *data) {
     return true;
 }
 
+// What to wait for before contents() holds what the GPU wrote.
+static MetalCommands startRead(MetalBufferHandle *handle, uint64_t offset, uint64_t length, bool &ok) {
+    auto *buf = handle->buffer;
+    ok = offset <= buf->length() && length <= buf->length() - offset && buf->contents();
+    if (!ok) return {};
+    // Managed buffers (macOS) keep a CPU copy that Metal updates only when
+    // asked to. Shared ones (mapRead / mapWrite, or any on iOS) are one memory.
+    if (buf->storageMode() != MTL::StorageModeManaged) return handle->lastWrite();
+    auto *cmd  = handle->deviceData->commandQueue->commandBuffer();
+    auto *blit = cmd ? cmd->blitCommandEncoder() : nullptr;
+    ok = blit != nullptr;
+    if (!ok) return {};
+    blit->synchronizeResource(buf);
+    blit->endEncoding();
+    handle->deviceData->commit(cmd);
+    return NS::RetainPtr(cmd);
+}
+
+static void copyOut(MetalBufferHandle *handle, uint64_t offset, uint64_t length, void *data) {
+    memcpy(data, static_cast<const uint8_t *>(handle->buffer->contents()) + offset, length);
+}
+
 bool Buffer::download(uint64_t offset, uint64_t length, void *data) {
     if (!native || !data) return false;
     MetalAutoreleasePool pool;
     auto handle = (MetalBufferHandle *)native;
-    auto *buf = handle->buffer;
-
-    // Check bounds
-    if (offset + length > buf->length()) return false;
-
-    // MTLResourceStorageModeManaged buffers keep a separate CPU-visible copy
-    // that Metal does not update automatically after a GPU write; an explicit
-    // blit-encoder synchronizeResource: + wait is required before contents()
-    // reflects the GPU side. Shared-mode buffers (mapRead/mapWrite, or any
-    // buffer on iOS) are always coherent, so this is skipped there.
-    if (buf->storageMode() == MTL::StorageModeManaged && handle->deviceData) {
-        auto *commandQueue = handle->deviceData->commandQueue;
-        auto *cmdBuffer = commandQueue->commandBuffer();
-        if (!cmdBuffer) return false;
-
-        auto *blitEncoder = cmdBuffer->blitCommandEncoder();
-        if (!blitEncoder) return false;
-
-        blitEncoder->synchronizeResource(buf);
-        blitEncoder->endEncoding();
-
-        cmdBuffer->commit();
-        cmdBuffer->waitUntilCompleted();
-    }
-
-    // Get buffer contents
-    uint8_t *src = static_cast<uint8_t *>(buf->contents());
-    if (!src) return false;
-
-    // Copy data
-    memcpy(data, src + offset, length);
+    bool ok = false;
+    MetalCommands commands = startRead(handle, offset, length, ok);
+    if (!ok) return false;
+    waitUntilFinished(commands.get(), "Buffer::download");
+    copyOut(handle, offset, length, data);
     return true;
 }
 
 void Buffer::downloadAsync(uint64_t offset, uint64_t length, void *data,
                            std::function<void(bool)> callback) {
-    callback(download(offset, length, data));
+    MetalAutoreleasePool pool;
+    auto handle = (MetalBufferHandle *)native;
+    bool started = false;
+    MetalCommands commands;
+    if (data) commands = startRead(handle, offset, length, started);
+    handle->deviceData->events.add(
+        [commands] { return isFinished(commands.get()); },
+        [started, self = shared_from_this(), handle, offset, length, data, callback = std::move(callback)](bool ok) {
+            ok = ok && started;
+            if (ok) copyOut(handle, offset, length, data);
+            if (callback) callback(ok);
+        });
 }
-

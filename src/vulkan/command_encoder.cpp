@@ -66,6 +66,11 @@ static void recordCompactedSize(VkCommandBuffer cmd, AccelerationStructureHandle
     as->compactedSizeRecorded = true;
 }
 
+// The commands write `buffer` with a copy (see BufferHandle::lastCopy).
+static void noteCopyInto(CommandEncoderHandle *encoder, const BufferHandle *buffer) {
+    if (buffer->lastCopy) encoder->copiedInto.push_back(buffer->lastCopy);
+}
+
 CommandEncoder::CommandEncoder(void *pd) {
     this->native = pd;
 
@@ -110,8 +115,13 @@ CommandEncoder::~CommandEncoder() {
     // Never finished: give up the recording slot (see DeviceData::acquireFrameLock()).
     if (data->holdsFrameLock && data->deviceData) {
         data->holdsFrameLock = false;
+        {
+            std::lock_guard<std::mutex> lock(data->deviceData->gpu_mutex);
+            data->deviceData->transfers.endRecording();
+        }
         data->deviceData->releaseFrameLock();
     }
+    for (VkSemaphore s : data->waitSemaphores) vkDestroySemaphore(data->device, s, nullptr);
     // Clean up query pool if it wasn't transferred to CommandBuffer
     if (data->timestampQueryPool != VK_NULL_HANDLE) {
         vkDestroyQueryPool(data->device, data->timestampQueryPool, nullptr);
@@ -202,14 +212,13 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                 // "skip this frame", same as a beginFrameRing() timeout.
                 uint32_t imageIndex = 0;
 
+                detail::WaitScope wait("CommandEncoder::beginRenderPass");
                 VkResult acquireResult = vkAcquireNextImageKHR(
                     data->device, data->swapchain, DeviceData::kWaitTimeoutNs,
                     data->imageAvailableSemaphore, VK_NULL_HANDLE, &imageIndex);
 
                 if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
-                    if (data->deviceData) {
-                        recreateSwapchain(data->deviceData);
-                    }
+                    if (data->deviceData) data->deviceData->swapchainOutOfDate = true;
                     return nullptr;
                 }
                 if (acquireResult != VK_SUCCESS && acquireResult != VK_SUBOPTIMAL_KHR) {
@@ -911,6 +920,7 @@ void CommandEncoder::clearBuffer(std::shared_ptr<Buffer> buffer,
                                   uint64_t offset, uint64_t size) {
     auto data      = (CommandEncoderHandle *)this->native;
     auto bufHandle = (BufferHandle *)buffer->native;
+    noteCopyInto(data, bufHandle);
     vkCmdFillBuffer(data->commandBuffer, bufHandle->buffer, offset, size, 0);
 }
 
@@ -934,6 +944,7 @@ void CommandEncoder::copyBufferToBuffer(std::shared_ptr<Buffer> source,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &barrier, 0, nullptr, 0, nullptr);
+    noteCopyInto(data, dst);
     VkBufferCopy region{ sourceOffset, destinationOffset, size };
     vkCmdCopyBuffer(data->commandBuffer, src->buffer, dst->buffer, 1, &region);
 }
@@ -1150,6 +1161,7 @@ void CommandEncoder::copyTextureToBuffer(
     region.imageOffset                     = { 0, 0, 0 };
     region.imageExtent                     = { mipWidth, mipHeight, 1 };
 
+    noteCopyInto(data, bufH);
     vkCmdCopyImageToBuffer(data->commandBuffer,
                            texH->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            bufH->buffer, 1, &region);
@@ -1375,6 +1387,16 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
         vkCmdWriteTimestamp(data->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, data->timestampQueryPool, 1);
     }
 
+    if (!data->copiedInto.empty()) {
+        // For Buffer::download(): the copies become visible to the CPU.
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(data->commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
+
     VkResult endResult = vkEndCommandBuffer(data->commandBuffer);
     if (endResult != VK_SUCCESS) {
         return nullptr;
@@ -1405,14 +1427,16 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     cbHandle->transientRenderPasses   = std::move(data->transientRenderPasses);
     cbHandle->transientFramebuffers   = std::move(data->transientFramebuffers);
     cbHandle->retainedUntilComplete   = std::move(data->retainedUntilComplete);
+    cbHandle->copiedInto              = std::move(data->copiedInto);
+    cbHandle->waitSemaphores          = std::move(data->waitSemaphores);
+    data->waitSemaphores.clear();
     
     // Transfer timing data
     if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        cbHandle->queryPool = data->timestampQueryPool;
+        cbHandle->timing = std::make_shared<TimingPool>(data->device, data->timestampQueryPool);
         cbHandle->timestampPeriod = data->timestampPeriod;
         cbHandle->queryStartIndex = 0;
         cbHandle->queryEndIndex = 1;
-        cbHandle->hasTimingData = true;
         // Null out the encoder's reference so it doesn't get destroyed
         data->timestampQueryPool = VK_NULL_HANDLE;
     }
@@ -1427,6 +1451,7 @@ void CommandEncoder::resolveQuerySet(std::shared_ptr<QuerySet> querySet,
     auto data     = (CommandEncoderHandle *)this->native;
     auto qs       = (QuerySetHandle *)querySet->native;
     auto dst      = (BufferHandle *)destination->native;
+    noteCopyInto(data, dst);
     vkCmdCopyQueryPoolResults(data->commandBuffer,
                               qs->queryPool,
                               firstQuery, queryCount,

@@ -27,8 +27,7 @@ namespace systems::leal::campello_gpu {
         // Independent copy of ownerTexture->deviceData, taken at creation
         // time (see Texture::createView()) — NOT derived from ownerTexture
         // at use time. TextureView::~TextureView() needs DeviceData to
-        // queue its deferred destroy (see PendingTextureDestroy in
-        // common.hpp), but a TextureView's lifetime is independent of its
+        // queue its deferred destroy (see Transfers::drop()), but a TextureView's lifetime is independent of its
         // owning Texture's: nothing stops the owning Texture (and its
         // TextureHandle, deleted by Texture::~Texture()) from being
         // destroyed first, which would leave ownerTexture dangling. This

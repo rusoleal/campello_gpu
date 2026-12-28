@@ -1,4 +1,5 @@
 #include "Metal.hpp"
+#include "common.hpp"
 #include <campello_gpu/command_buffer.hpp>
 
 using namespace systems::leal::campello_gpu;
@@ -11,10 +12,9 @@ CommandBuffer::~CommandBuffer() {
     }
 }
 
-uint64_t CommandBuffer::getGPUExecutionTime() {
-    if (native == nullptr) return 0;
-    auto *cmdBuf = static_cast<MTL::CommandBuffer *>(native);
-    
+static uint64_t executionTime(MTL::CommandBuffer *cmdBuf) {
+    if (cmdBuf == nullptr) return 0;
+
     // GPUStartTime and GPUEndTime are in seconds (CFTimeInterval)
     double startTime = cmdBuf->GPUStartTime();
     double endTime = cmdBuf->GPUEndTime();
@@ -26,6 +26,19 @@ uint64_t CommandBuffer::getGPUExecutionTime() {
     return 0;
 }
 
+uint64_t CommandBuffer::getGPUExecutionTime() {
+    return executionTime(static_cast<MTL::CommandBuffer *>(native));
+}
+
 void CommandBuffer::getGPUExecutionTimeAsync(std::function<void(uint64_t)> callback) {
-    callback(getGPUExecutionTime());
+    if (!callback) return;
+    MetalAutoreleasePool pool;
+    auto *cmdBuf = static_cast<MTL::CommandBuffer *>(native);
+    MetalCommands commands;
+    if (cmdBuf->status() >= MTL::CommandBufferStatusCommitted) commands = NS::RetainPtr(cmdBuf);
+    static_cast<MetalDeviceData *>(device)->events.add(
+        [commands] { return isFinished(commands.get()); },
+        [commands, callback = std::move(callback)](bool ok) {
+            callback(ok ? executionTime(commands.get()) : 0);
+        });
 }

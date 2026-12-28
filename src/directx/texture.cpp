@@ -277,159 +277,103 @@ TextureUsage Texture::getUsage() {
     return static_cast<TextureHandle*>(native)->usage;
 }
 
-bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length) {
-    if (!native || !data || length == 0) return false;
-    auto* h = static_cast<TextureHandle*>(native);
-    if (!h->device || !h->queue) return false;
+namespace {
+struct TextureRead {
+    std::shared_ptr<DeviceData::Readback> readback;  // null on failure
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT    footprint = {};
+    UINT                                  numRows = 0;
+    UINT64                                rowSizeInBytes = 0, totalBytes = 0;
 
-    // Get texture description and calculate footprint first to determine required buffer size
+    // Rows tightly packed, no more than `length` bytes.
+    bool copyTo(void* data, uint64_t length) const {
+        return readback->read(totalBytes, [&](const uint8_t* src) {
+            const UINT64 pitch = footprint.Footprint.RowPitch;
+            uint64_t at = 0;
+            for (UINT slice = 0; slice < footprint.Footprint.Depth; ++slice) {
+                for (UINT row = 0; row < numRows && at < length; ++row, at += rowSizeInBytes) {
+                    memcpy(static_cast<uint8_t*>(data) + at, src + (UINT64(slice) * numRows + row) * pitch,
+                           static_cast<size_t>((std::min)(rowSizeInBytes, length - at)));
+                }
+            }
+        });
+    }
+};
+
+TextureRead startRead(TextureHandle* h, uint32_t mipLevel, uint32_t arrayLayer) {
+    TextureRead r;
     D3D12_RESOURCE_DESC texDesc = h->resource->GetDesc();
     UINT subresource = CalcSubresource(mipLevel, arrayLayer, 0,
         texDesc.MipLevels, texDesc.DepthOrArraySize);
-
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
-    UINT numRows;
-    UINT64 rowSizeInBytes;
-    UINT64 totalBytes;
     h->device->GetCopyableFootprints(&texDesc, subresource, 1, 0,
-        &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+        &r.footprint, &r.numRows, &r.rowSizeInBytes, &r.totalBytes);
+    const auto& footprint = r.footprint;
+    r.readback = h->deviceData->readBack(r.totalBytes, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* readbackBuf) {
+        // Transition texture to COPY_SOURCE from whatever it's actually in right
+        // now -- hardcoding COMMON here was wrong for any texture that had just
+        // been rendered into (RenderPassEncoder::end() leaves those in
+        // PIXEL_SHADER_RESOURCE|NON_PIXEL_SHADER_RESOURCE, not COMMON): the
+        // false StateBefore claim gets queued as a D3D12 debug-layer error
+        // (this backend only drains debug messages once per Device::submit(),
+        // so it surfaces later than it actually fires), and unconditionally
+        // restoring to COMMON below left TextureHandle::currentState stale
+        // regardless of where the texture actually started -- a later pass
+        // reusing this texture would then barrier from the stale tracked state
+        // instead of the real one. Reproduced on real hardware (Intel Iris
+        // Graphics 550) via a texture rendered into, downloaded, then reused as
+        // a render target in a second pass.
+        D3D12_RESOURCE_STATES originalState = h->currentState;
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource   = h->resource;
+        barrier.Transition.StateBefore = originalState;
+        barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.Subresource = subresource;
+        list->ResourceBarrier(1, &barrier);
 
-    // Ensure the provided length is sufficient
-    if (length < rowSizeInBytes * numRows) {
-        // The user-provided buffer might be tightly packed, but we need to handle row pitch
-        // Continue anyway and copy only what fits
-    }
+        // Copy texture to buffer
+        D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+        srcLoc.pResource        = h->resource;
+        srcLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = subresource;
 
-    // Create a readback buffer (must be large enough for the footprint)
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+        dstLoc.pResource       = readbackBuf;
+        dstLoc.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = footprint;
 
-    D3D12_RESOURCE_DESC rd = {};
-    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width            = totalBytes;  // Use the actual required size from GetCopyableFootprints
-    rd.Height           = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels        = 1;
-    rd.Format           = DXGI_FORMAT_UNKNOWN;
-    rd.SampleDesc.Count = 1;
-    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-    ID3D12Resource* readbackBuf = nullptr;
-    if (FAILED(h->device->CreateCommittedResource(
-            &hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr, IID_PPV_ARGS(&readbackBuf)))) return false;
+        // Transition texture back to its original state (not hardcoded COMMON)
+        // -- keeps TextureHandle::currentState accurate for whatever the next
+        // caller does with this texture; no update to h->currentState needed
+        // since it's restored to exactly the value it already held.
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.StateAfter  = originalState;
+        list->ResourceBarrier(1, &barrier);
+    });
+    return r;
+}
+}  // namespace
 
-    // Create a command allocator and list
-    ID3D12CommandAllocator* alloc = nullptr;
-    ID3D12GraphicsCommandList* list = nullptr;
-    if (FAILED(h->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  IID_PPV_ARGS(&alloc)))) {
-        readbackBuf->Release();
-        return false;
-    }
-    if (FAILED(h->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                             alloc, nullptr, IID_PPV_ARGS(&list)))) {
-        alloc->Release();
-        readbackBuf->Release();
-        return false;
-    }
-
-    // Transition texture to COPY_SOURCE from whatever it's actually in right
-    // now -- hardcoding COMMON here was wrong for any texture that had just
-    // been rendered into (RenderPassEncoder::end() leaves those in
-    // PIXEL_SHADER_RESOURCE|NON_PIXEL_SHADER_RESOURCE, not COMMON): the
-    // false StateBefore claim gets queued as a D3D12 debug-layer error
-    // (this backend only drains debug messages once per Device::submit(),
-    // so it surfaces later than it actually fires), and unconditionally
-    // restoring to COMMON below left TextureHandle::currentState stale
-    // regardless of where the texture actually started -- a later pass
-    // reusing this texture would then barrier from the stale tracked state
-    // instead of the real one. Reproduced on real hardware (Intel Iris
-    // Graphics 550) via a texture rendered into, downloaded, then reused as
-    // a render target in a second pass.
-    D3D12_RESOURCE_STATES originalState = h->currentState;
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource   = h->resource;
-    barrier.Transition.StateBefore = originalState;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barrier.Transition.Subresource = subresource;
-    list->ResourceBarrier(1, &barrier);
-
-    // Copy texture to buffer
-    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-    srcLoc.pResource        = h->resource;
-    srcLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    srcLoc.SubresourceIndex = subresource;
-
-    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-    dstLoc.pResource       = readbackBuf;
-    dstLoc.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dstLoc.PlacedFootprint = footprint;
-
-    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-    // Transition texture back to its original state (not hardcoded COMMON)
-    // -- keeps TextureHandle::currentState accurate for whatever the next
-    // caller does with this texture; no update to h->currentState needed
-    // since it's restored to exactly the value it already held.
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barrier.Transition.StateAfter  = originalState;
-    list->ResourceBarrier(1, &barrier);
-
-    if (FAILED(list->Close())) {
-        list->Release();
-        alloc->Release();
-        readbackBuf->Release();
-        return false;
-    }
-
-    // Execute and wait
-    ID3D12CommandList* lists[] = { list };
-    h->queue->ExecuteCommandLists(1, lists);
-
-    ID3D12Fence* fence = nullptr;
-    h->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-    h->queue->Signal(fence, 1);
-    if (fence->GetCompletedValue() < 1) {
-        HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        fence->SetEventOnCompletion(1, event);
-        WaitForSingleObject(event, INFINITE);
-        CloseHandle(event);
-    }
-
-    // Map and copy data
-    bool result = false;
-    void* mapped = nullptr;
-    D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(length) };
-    if (SUCCEEDED(readbackBuf->Map(0, &readRange, &mapped))) {
-        // Handle row pitch differences
-        if (footprint.Footprint.RowPitch == rowSizeInBytes) {
-            // Tightly packed, copy all at once
-            memcpy(data, mapped, length);
-        } else {
-            // Need to copy row by row
-            uint8_t* dst = static_cast<uint8_t*>(data);
-            uint8_t* src = static_cast<uint8_t*>(mapped);
-            for (UINT row = 0; row < numRows; ++row) {
-                memcpy(dst + row * rowSizeInBytes,
-                       src + row * footprint.Footprint.RowPitch,
-                       static_cast<size_t>(rowSizeInBytes));
-            }
-        }
-        readbackBuf->Unmap(0, nullptr);
-        result = true;
-    }
-
-    fence->Release();
-    list->Release();
-    alloc->Release();
-    readbackBuf->Release();
-    return result;
+bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length) {
+    if (!native || !data || length == 0) return false;
+    auto* h = static_cast<TextureHandle*>(native);
+    if (!h->device || !h->deviceData) return false;
+    TextureRead r = startRead(h, mipLevel, arrayLayer);
+    if (!r.readback) return false;
+    h->deviceData->waitForTransfer(r.readback->serial, "Texture::download");
+    return r.copyTo(data, length);
 }
 
 void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, uint64_t length,
                             std::function<void(bool)> callback) {
-    callback(download(mipLevel, arrayLayer, data, length));
+    auto* h = static_cast<TextureHandle*>(native);
+    DeviceData* d = h->deviceData;
+    TextureRead r;
+    if (data && length > 0) r = startRead(h, mipLevel, arrayLayer);
+    d->events.add([d, r] { return !r.readback || d->isTransferDone(r.readback->serial); },
+                  [r, data, length, callback = std::move(callback)](bool ok) {
+                      ok = ok && r.readback && r.copyTo(data, length);
+                      if (callback) callback(ok);
+                  });
 }

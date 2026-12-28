@@ -37,6 +37,8 @@ namespace systems::leal::campello_gpu {
          * Launches `workgroupCountX × workgroupCountY × workgroupCountZ` thread groups,
          * each of a size determined by the bound compute pipeline.
          *
+         * **Non-blocking.**
+         *
          * @param workgroupCountX Number of thread groups along the X axis.
          * @param workgroupCountY Number of thread groups along the Y axis (default: 1).
          * @param workgroupCountZ Number of thread groups along the Z axis (default: 1).
@@ -51,6 +53,8 @@ namespace systems::leal::campello_gpu {
          * The GPU reads the X/Y/Z workgroup counts from `indirectBuffer` at
          * `indirectOffset` at execution time, enabling GPU-driven dispatch.
          *
+         * **Non-blocking.**
+         *
          * @param indirectBuffer Buffer containing the dispatch arguments.
          * @param indirectOffset Byte offset within the buffer to the argument struct.
          */
@@ -62,11 +66,15 @@ namespace systems::leal::campello_gpu {
          *
          * Must be called exactly once after all dispatch commands. After this call
          * the encoder must not be used again.
+         *
+         * **Non-blocking.**
          */
         void end();
 
         /**
          * @brief Binds a `BindGroup` to the given index for subsequent dispatches.
+         *
+         * **Non-blocking.**
          *
          * @param index                  Binding group index in the pipeline layout.
          * @param bindGroup              The resource group to bind.
@@ -84,6 +92,8 @@ namespace systems::leal::campello_gpu {
          *
          * Must be called before any dispatch. The pipeline encodes the compute shader
          * entry point and thread execution configuration.
+         *
+         * **Non-blocking.**
          *
          * @param pipeline The compiled compute pipeline to use.
          */

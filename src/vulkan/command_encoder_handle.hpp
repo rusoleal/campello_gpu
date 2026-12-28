@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -35,6 +36,9 @@ namespace systems::leal::campello_gpu
         // Objects the recorded commands use (e.g. imported external images),
         // released with the CommandBuffer once the GPU is done with it.
         std::vector<std::shared_ptr<void>> retainedUntilComplete;
+        /// See CommandBufferHandle.
+        std::vector<std::shared_ptr<std::atomic<uint64_t>>> copiedInto;
+        std::vector<VkSemaphore> waitSemaphores;
         
         // GPU timing support
         VkPhysicalDevice         physicalDevice;

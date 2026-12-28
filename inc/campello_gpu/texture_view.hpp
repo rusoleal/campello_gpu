@@ -56,6 +56,9 @@ namespace systems::leal::campello_gpu
          *
          * The caller must cast the native handle to `void*` before passing it.
          * On Metal with ARC, use `(__bridge void*)` to avoid ownership transfer:
+         *
+         * **Non-blocking.**
+         *
          * @code
          * auto view = TextureView::fromNative((__bridge void *)drawable.texture);
          * @endcode

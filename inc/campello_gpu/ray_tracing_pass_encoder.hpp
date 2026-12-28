@@ -42,12 +42,16 @@ namespace systems::leal::campello_gpu {
          *
          * Must be called before any `traceRays()` invocation.
          *
+         * **Non-blocking.**
+         *
          * @param pipeline The compiled ray tracing pipeline to use.
          */
         void setPipeline(std::shared_ptr<RayTracingPipeline> pipeline);
 
         /**
          * @brief Binds a `BindGroup` to the given index for subsequent trace calls.
+         *
+         * **Non-blocking.**
          *
          * @param index                  Binding group index in the pipeline layout.
          * @param bindGroup              The resource group to bind.
@@ -67,6 +71,8 @@ namespace systems::leal::campello_gpu {
          * once per ray; the launch dimensions are available inside the shader as the
          * dispatch grid size.
          *
+         * **Non-blocking.**
+         *
          * @param width  Number of rays along the X axis (typically the render target width).
          * @param height Number of rays along the Y axis (default: 1).
          * @param depth  Number of rays along the Z axis (default: 1).
@@ -78,6 +84,8 @@ namespace systems::leal::campello_gpu {
          *
          * Must be called exactly once after all trace commands. After this call the
          * encoder must not be used again.
+         *
+         * **Non-blocking.**
          */
         void end();
     };

@@ -101,6 +101,7 @@ void CommandEncoder::clearBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset
     blitEncoder->fillBuffer(
         bufferHandle->buffer,
         NS::Range::Make(offset, size), 0);
+    bufferHandle->copiedBy(cmdBuffer);
     blitEncoder->endEncoding();
 }
 
@@ -118,6 +119,7 @@ void CommandEncoder::copyBufferToBuffer(
         sourceHandle->buffer, sourceOffset,
         destHandle->buffer, destinationOffset,
         size);
+    destHandle->copiedBy(cmdBuffer);
     blitEncoder->endEncoding();
 }
 
@@ -239,6 +241,7 @@ void CommandEncoder::copyTextureToBuffer(
         blitEncoder->synchronizeResource(buf);
     }
 
+    bufHandle->copiedBy(cmdBuffer);
     blitEncoder->endEncoding();
 }
 
@@ -289,7 +292,9 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     MetalAutoreleasePool pool;
     auto *cmdBuffer = static_cast<MTL::CommandBuffer *>(native);
     cmdBuffer->retain();
-    return std::shared_ptr<CommandBuffer>(new CommandBuffer(cmdBuffer));
+    auto finished = std::shared_ptr<CommandBuffer>(new CommandBuffer(cmdBuffer));
+    finished->device = device;
+    return finished;
 }
 
 void CommandEncoder::resolveQuerySet(
@@ -309,6 +314,7 @@ void CommandEncoder::resolveQuerySet(
         destHandle->buffer,
         destinationOffset,
         queryCount * sizeof(uint64_t));
+    destHandle->copiedBy(cmdBuffer);
     blitEncoder->endEncoding();
 }
 

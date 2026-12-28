@@ -98,6 +98,7 @@ float Device::getTemporalUpscalerMaxScale() {
 }
 
 std::shared_ptr<TemporalUpscaler> Device::createTemporalUpscaler(const TemporalUpscalerDescriptor &descriptor) {
+    detail::WaitScope wait("Device::createTemporalUpscaler");  // for the shader compiler
     if (!supportsTemporalUpscaler() || descriptor.inputWidth == 0 || descriptor.inputHeight == 0 ||
         descriptor.outputWidth < descriptor.inputWidth || descriptor.outputHeight < descriptor.inputHeight) {
         return nullptr;

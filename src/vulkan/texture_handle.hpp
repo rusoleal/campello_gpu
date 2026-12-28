@@ -14,9 +14,9 @@ namespace systems::leal::campello_gpu {
     struct TextureHandle {
         VkDevice               device;
         VkPhysicalDevice       physicalDevice;
-        VkCommandPool          commandPool;
-        VkQueue                graphicsQueue;
-        std::shared_ptr<Buffer> buffer;
+        /// Bytes of layer 0's whole mip chain: what Texture::upload() accepts.
+        /// 0 for imported textures, which have no CPU path.
+        uint64_t               uploadSize = 0;
         VkImage                image;
         VkDeviceMemory         imageMemory;
         VkImageView            defaultView; ///< Default view created at creation time (destroyed with texture).

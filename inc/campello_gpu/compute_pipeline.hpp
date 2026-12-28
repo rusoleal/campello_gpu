@@ -52,6 +52,8 @@ namespace systems::leal::campello_gpu
 
         /**
          * @brief Returns the workgroup size this pipeline will use at dispatch time.
+         *
+         * **Non-blocking.**
          */
         WorkgroupSize getWorkgroupSize() const;
     };

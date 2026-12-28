@@ -39,6 +39,8 @@ namespace systems::leal::campello_gpu
          * Query this before creating a device to know which optional capabilities
          * (e.g. ray tracing, BC texture compression) are available.
          *
+         * **Non-blocking.**
+         *
          * @return A set of `Feature` values indicating supported optional features.
          */
         std::set<Feature> getFeatures();
@@ -48,6 +50,8 @@ namespace systems::leal::campello_gpu
          *
          * Same meaning as `Device::getRayTracingCapabilities()`; query it
          * before creating a device to choose an adapter.
+         *
+         * **Non-blocking.**
          *
          * @return The adapter's ray tracing capabilities; all-default
          *         (`RayTracingTier::none`) when ray tracing is unavailable.

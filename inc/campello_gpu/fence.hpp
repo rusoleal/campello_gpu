@@ -8,7 +8,7 @@ namespace systems::leal::campello_gpu
      * @brief Binary GPU completion fence.
      *
      * A Fence is signaled by the GPU after a specific command buffer finishes
-     * executing. The CPU can block on it (wait) or poll (isSignaled) to know
+     * executing. The CPU can block on it (wait) or poll it (isSignaled) to know
      * when it is safe to reuse the resources associated with that submission.
      *
      * Typical frame-in-flight usage:
@@ -28,6 +28,9 @@ namespace systems::leal::campello_gpu
         ~Fence();
         /**
          * @brief Block until the GPU signals this fence.
+         *
+         * **Blocking**: may wait for the GPU, up to `timeoutNs`. With a timeout of 0 it only checks.
+         *
          * @param timeoutNs Maximum time to wait in nanoseconds.
          *                  Default (UINT64_MAX) waits forever.
          * @return true if the fence was signaled, false if the timeout expired.
@@ -35,6 +38,9 @@ namespace systems::leal::campello_gpu
         bool wait(uint64_t timeoutNs = UINT64_MAX);
         /**
          * @brief Poll whether the fence has been signaled without blocking.
+         *
+         * **Non-blocking.**
+         *
          * @return true if the GPU has completed the associated work.
          */
         bool isSignaled() const;
@@ -62,6 +68,9 @@ namespace systems::leal::campello_gpu
          *   too, not just the one you happened to check.
          * - WebGPU does not yet implement failure detection and always
          *   reports false here.
+         *
+         * **Non-blocking.**
+         *
          * @return true if the tracked submission (Metal) or its device
          *         (Vulkan/DirectX) failed.
          */
@@ -74,6 +83,9 @@ namespace systems::leal::campello_gpu
          * per-backend granularity difference).
          * Empty if `didFail()` is false, or on backends that don't implement
          * failure detection.
+         *
+         * **Non-blocking.**
+         *
          * @return the failure description, or an empty string.
          */
         std::string failureReason() const;

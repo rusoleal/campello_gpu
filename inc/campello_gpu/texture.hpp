@@ -54,6 +54,8 @@ namespace systems::leal::campello_gpu
          * A view is required wherever a texture is bound — render-pass color/depth
          * attachments, shader `texture2d` bindings, etc.
          *
+         * **Non-blocking.**
+         *
          * @param format         Pixel format of the view. Pass the texture's own format
          *                       unless you need a reinterpretation.
          * @param arrayLayerCount Number of array layers to include. Pass -1 (default) to
@@ -101,6 +103,8 @@ namespace systems::leal::campello_gpu
          * `data` can be reused as soon as this returns. The GPU may still be
          * copying then; work submitted later sees the new pixels.
          *
+         * **Non-blocking.**
+         *
          * @param offset Byte offset within the texture storage.
          * @param length Number of bytes to write.
          * @param data   Pointer to the source pixel data.
@@ -116,8 +120,8 @@ namespace systems::leal::campello_gpu
          * For more control over the copy process (e.g., async readback), use
          * `CommandEncoder::copyTextureToBuffer()` directly.
          *
-         * **Note:** This method creates a temporary buffer, records a command, submits it,
-         * and waits for GPU completion. It is synchronous and may stall the pipeline.
+         * **Blocking**: may wait for the GPU to finish the work before it.
+         * `downloadAsync()` doesn't wait.
          *
          * @param mipLevel   Mip level to download.
          * @param arrayLayer Array layer (for array textures) or depth slice (for 3D) to download.
@@ -130,17 +134,17 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Downloads texture pixel data to CPU memory, with a callback.
          *
-         * Non-blocking only on WebGPU, where the callback comes from the
-         * browser's event loop (no `emscripten_sleep`). On Metal, Vulkan and
-         * Direct3D 12 it calls `download()`, which waits for the GPU, then
-         * the callback, before returning.
+         * The pixels are what the texture holds after everything submitted
+         * before this call. `callback` runs in `Device::processEvents()`, and
+         * nowhere else, on every backend. `data` must stay valid until then;
+         * the texture may be dropped.
          *
-         * To read frames back without ever waiting (video, streaming), record
+         * To read many frames back (video, streaming), record
          * `CommandEncoder::copyTextureToBuffer()` into a `BufferUsage::mapRead`
-         * buffer in the same submission as the drawing, submit with a
-         * `Fence`, and once `Fence::isSignaled()` call
-         * `Buffer::downloadAsync()` on that buffer: on Metal and Vulkan it is
-         * then a plain copy from mapped memory.
+         * buffer in the same submission as the drawing, and call
+         * `Buffer::downloadAsync()` on that buffer: it saves a copy.
+         *
+         * **Non-blocking.**
          *
          * @param mipLevel   Mip level to download.
          * @param arrayLayer Array layer (for array textures) or depth slice (for 3D) to download.
@@ -151,11 +155,11 @@ namespace systems::leal::campello_gpu
         void downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint64_t length,
                            std::function<void(bool)> callback);
 
-        /** @brief Returns the number of depth slices or array layers. */
+        /** @brief Returns the number of depth slices or array layers. **Non-blocking.** */
         uint32_t    getDepthOrarrayLayers();
-        /** @brief Returns the dimensionality of the texture (1D, 2D, or 3D). */
+        /** @brief Returns the dimensionality of the texture (1D, 2D, or 3D). **Non-blocking.** */
         TextureType getDimension();
-        /** @brief Returns the pixel format of the texture. */
+        /** @brief Returns the pixel format of the texture. **Non-blocking.** */
         PixelFormat getFormat();
 
         /**
@@ -172,17 +176,19 @@ namespace systems::leal::campello_gpu
          * | Vulkan | `VkImage` |
          * | Direct3D 12 | `ID3D12Resource*` |
          * | WebGPU | `WGPUTexture` |
+         *
+         * **Non-blocking.**
          */
         uint64_t getNativeHandle();
-        /** @brief Returns the width of the texture in texels. */
+        /** @brief Returns the width of the texture in texels. **Non-blocking.** */
         uint32_t    getWidth();
-        /** @brief Returns the height of the texture in texels. */
+        /** @brief Returns the height of the texture in texels. **Non-blocking.** */
         uint32_t    getHeight();
-        /** @brief Returns the number of mip-map levels. */
+        /** @brief Returns the number of mip-map levels. **Non-blocking.** */
         uint32_t    getMipLevelCount();
-        /** @brief Returns the MSAA sample count (1 = no multisampling). */
+        /** @brief Returns the MSAA sample count (1 = no multisampling). **Non-blocking.** */
         uint32_t    getSampleCount();
-        /** @brief Returns the usage flags the texture was created with. */
+        /** @brief Returns the usage flags the texture was created with. **Non-blocking.** */
         TextureUsage getUsage();
     };
 }
