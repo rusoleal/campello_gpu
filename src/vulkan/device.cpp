@@ -3843,13 +3843,21 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    // When this command buffer touched the swapchain, also signal
-    // genCompleteSemaphores[gen] alongside renderFinished — chained below into
-    // a second, empty submission that signals inFlightFences[gen] once this
+    // Always also signal genCompleteSemaphores[gen] — chained below into a
+    // second, empty submission that signals inFlightFences[gen] once this
     // real submission's GPU work is done. That keeps beginFrameRing()'s own
     // bookkeeping accurate regardless of the caller supplying its own fence
     // here instead of using the no-fence submit() overload — see
     // DeviceData::genCompleteSemaphores' doc comment for the full rationale.
+    // Not only for swapchain frames: this slot's descriptor pool and command
+    // buffer are as much in use by off-screen work (a paint engine's own
+    // fenced passes). Chaining only swapchain submits left inFlightFences[gen]
+    // signaled from the slot's previous use, so beginFrameRing() reset
+    // descriptorPools[gen] under a submission still running
+    // (VUID-vkResetDescriptorPool-descriptorPool-00313): its descriptor sets,
+    // allocated again, were rewritten while the GPU read them, and draws
+    // sampled the wrong textures. DirectX 12's overload records its ring slot
+    // the same way, for the same reason.
     // Surface presents — see the no-fence overload above.
     std::vector<SurfacePresent> surfacePresents = std::move(cbHandle->surfacePresents);
     std::vector<VkSemaphore>          waitSemaphores;
@@ -3859,8 +3867,8 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         waitSemaphores.push_back(deviceData->imageAvailableSemaphores[gen]);
         waitStages.push_back(waitStage);
         signalSemaphores.push_back(*renderFinished);
-        signalSemaphores.push_back(deviceData->genCompleteSemaphores[gen]);
     }
+    signalSemaphores.push_back(deviceData->genCompleteSemaphores[gen]);
     appendSurfaceSubmitSync(surfacePresents, waitSemaphores, waitStages, signalSemaphores);
 
     VkSubmitInfo submitInfo{};
@@ -3891,20 +3899,21 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         cbHandle->submitted = true;
         completeSurfacePresents(deviceData->graphicsQueue, surfacePresents, true);
 
+        // Chained empty submission: becomes eligible to run only once
+        // genCompleteSemaphores[gen] is signaled above (i.e. once the real
+        // work's GPU execution completes), at which point it immediately
+        // signals inFlightFences[gen] — see this function's earlier
+        // comment block for why.
+        vkResetFences(deviceData->device, 1, &deviceData->inFlightFences[gen]);
+        VkPipelineStageFlags genWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo genSubmitInfo{};
+        genSubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        genSubmitInfo.waitSemaphoreCount = 1;
+        genSubmitInfo.pWaitSemaphores    = &deviceData->genCompleteSemaphores[gen];
+        genSubmitInfo.pWaitDstStageMask  = &genWaitStage;
+        vkQueueSubmit(deviceData->graphicsQueue, 1, &genSubmitInfo, deviceData->inFlightFences[gen]);
+
         if (renderFinished) {
-            // Chained empty submission: becomes eligible to run only once
-            // genCompleteSemaphores[gen] is signaled above (i.e. once the real
-            // work's GPU execution completes), at which point it immediately
-            // signals inFlightFences[gen] — see this function's earlier
-            // comment block for why.
-            vkResetFences(deviceData->device, 1, &deviceData->inFlightFences[gen]);
-            VkPipelineStageFlags genWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-            VkSubmitInfo genSubmitInfo{};
-            genSubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            genSubmitInfo.waitSemaphoreCount = 1;
-            genSubmitInfo.pWaitSemaphores    = &deviceData->genCompleteSemaphores[gen];
-            genSubmitInfo.pWaitDstStageMask  = &genWaitStage;
-            vkQueueSubmit(deviceData->graphicsQueue, 1, &genSubmitInfo, deviceData->inFlightFences[gen]);
             VkPresentInfoKHR presentInfo{};
             presentInfo.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
             presentInfo.waitSemaphoreCount = 1;
@@ -3951,6 +3960,10 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         }
     }
     // NOTE: intentionally NOT calling vkQueueWaitIdle — caller waits on fence.
+    // Like the no-fence overload: this slot keeps the command buffer (and the
+    // staging buffers and framebuffers it holds) until beginFrameRing() has
+    // seen inFlightFences[gen], whether or not the caller keeps its fence.
+    deviceData->genCommandBuffer[gen] = commandBuffer;
     deviceData->commandsSubmitted++;
     // Recording for this frame is over (see DeviceData::acquireFrameLock()).
     if (cbHandle->holdsFrameLock) {

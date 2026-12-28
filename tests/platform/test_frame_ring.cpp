@@ -19,6 +19,8 @@
 #include <campello_gpu/command_encoder.hpp>
 #include <campello_gpu/command_buffer.hpp>
 #include <campello_gpu/buffer.hpp>
+#include <campello_gpu/fence.hpp>
+#include <campello_gpu/validation_diagnostics.hpp>
 #include <campello_gpu/texture.hpp>
 #include <campello_gpu/bind_group.hpp>
 #include <campello_gpu/bind_group_layout.hpp>
@@ -56,7 +58,7 @@ static std::shared_ptr<Device> tryCreateDevice() {
 // Frame-ring reuse
 // ---------------------------------------------------------------------------
 
-// Runs well past kFramesInFlight (2 on Vulkan) so every ring slot gets
+// Runs well past kFramesInFlight (3 on Vulkan) so every ring slot gets
 // waited-on, reset, and reused several times over -- not just once. Device::
 // submit() no longer blocks (see DeviceData::beginFrameRing()'s doc
 // comment), so a regression here would show up as either a crash/validation
@@ -79,6 +81,77 @@ TEST(FrameRing, ManyConsecutiveFrameCyclesDoNotHang) {
         device->submit(cmdBuffer);
     }
     SUCCEED();
+}
+
+// A submit with the caller's own fence and no swapchain (a paint engine's
+// off-screen passes) still holds its ring slot: by the time the ring comes
+// back to that slot -- and beginFrameRing() resets its descriptor pool and
+// frees its command buffer -- the work must be done. Vulkan's
+// submit(commands, fence) used to signal the slot's fence only for swapchain
+// frames, so the slot looked free while its work still ran
+// (VUID-vkResetDescriptorPool-descriptorPool-00313); on a tablet, draws then
+// read rewritten descriptor sets and sampled the wrong textures. The work
+// here is long (copies of a 64 MB buffer) so the GPU is still busy when the
+// ring wraps, unless the ring waits for it.
+//
+// Not on Metal or the web: they have no ring of slots for submits to hold.
+TEST(FrameRing, AFencedOffscreenSubmitHoldsItsSlotUntilDone) {
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+    GTEST_SKIP() << "No frames-in-flight ring on this backend";
+#endif
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    resetValidationErrorCount();
+
+    constexpr uint64_t kBytes = 64ull << 20;
+    const auto copies = static_cast<BufferUsage>(
+        static_cast<int>(BufferUsage::copySrc) | static_cast<int>(BufferUsage::copyDst));
+    auto a = device->createBuffer(kBytes, copies);
+    auto b = device->createBuffer(kBytes, copies);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    auto small = device->createBuffer(1024, BufferUsage::storage);
+    ASSERT_NE(small, nullptr);
+
+    // The ring's size (kFramesInFlight in src/<backend>/common.hpp): keep in
+    // step. The encoder that comes back to the fenced submit's slot is the
+    // ring's size after it; the fence is checked as soon as that encoder
+    // exists, before anything else is queued behind the copies (later
+    // submits wait behind them on the queue, so checking any later would
+    // pass whether the ring waited or not).
+#if defined(_WIN32)
+    constexpr int kRing = 8;
+#else
+    constexpr int kRing = 3;
+#endif
+    for (int round = 0; round < 4; ++round) {
+        auto fence = device->createFence();
+        ASSERT_NE(fence, nullptr);
+        auto encoder = device->createCommandEncoder();
+        ASSERT_NE(encoder, nullptr) << "round " << round;
+        for (int i = 0; i < 16; ++i) {
+            encoder->copyBufferToBuffer(a, 0, b, 0, kBytes);
+            encoder->copyBufferToBuffer(b, 0, a, 0, kBytes);
+        }
+        device->submit(encoder->finish(), fence);
+
+        // The ring's other slots, each with a little work of its own.
+        for (int i = 0; i < kRing - 1; ++i) {
+            auto e = device->createCommandEncoder();
+            ASSERT_NE(e, nullptr) << "round " << round << ", encoder " << i;
+            e->clearBuffer(small, 0, 1024);
+            device->submit(e->finish());
+        }
+        auto again = device->createCommandEncoder();   // the fenced submit's slot
+        ASSERT_NE(again, nullptr) << "round " << round;
+        EXPECT_TRUE(fence->isSignaled())
+            << "round " << round << ": the ring reused the fenced submit's slot while it still ran";
+        again->clearBuffer(small, 0, 1024);
+        device->submit(again->finish());
+        fence->wait();
+    }
+    device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u);
 }
 
 // ---------------------------------------------------------------------------
