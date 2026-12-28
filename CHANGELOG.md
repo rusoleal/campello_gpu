@@ -6,6 +6,7 @@ All notable changes to campello_gpu are documented here.
 
 ### Added
 - **HarmonyOS (build support, not yet run on a device).** The Vulkan backend builds with the OpenHarmony SDK (`ohos.cmake`, API 20): surfaces from an `OHNativeWindow*` through `VK_OHOS_surface`, for both `createDefaultDevice()` and `createSurface()`, and logging to hilog. `OH_NativeBuffer` import isn't implemented: `supportsExternalImage()` returns false. CI compiles it, with the tests, for `arm64-v8a` and `x86_64`.
+- **`examples/harmonyos`**: a triangle app that also shows the driver's Vulkan version and extensions. A CI workflow builds it into an unsigned HAP.
 
 ## [0.48.2] - 2026-12-28
 
