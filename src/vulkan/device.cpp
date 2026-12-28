@@ -1914,8 +1914,9 @@ std::shared_ptr<Buffer> Device::createBuffer(uint64_t size, BufferUsage usage)
     return handle ? std::shared_ptr<Buffer>(new Buffer(handle)) : nullptr;
 }
 
-BufferHandle *systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uint64_t size,
-                                                              BufferUsage usage, bool counted)
+// (Trailing return type: the HarmonyOS SDK has a global BufferHandle too.)
+auto systems::leal::campello_gpu::createBufferHandle(DeviceData *deviceData, uint64_t size, BufferUsage usage,
+                                                     bool counted) -> BufferHandle *
 {
 
     const bool needsHostVisible = ((int)usage & (int)BufferUsage::mapRead) ||

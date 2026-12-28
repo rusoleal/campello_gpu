@@ -236,6 +236,7 @@ TEST(Blocking, SlowWaitsAreReportedByName) {
     auto buffer = w.device->createBuffer(256, BufferUsage::storage);
     auto busy = w.keepBusy();
     ASSERT_TRUE(buffer && busy);
+    if (busy->isSignaled()) GTEST_SKIP() << "This driver runs submits at once (a software one)";
     std::vector<uint8_t> out(256);
     std::vector<std::string> names;
     double waited = 0;

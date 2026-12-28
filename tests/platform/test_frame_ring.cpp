@@ -205,6 +205,7 @@ TEST(FrameRing, TextureUploadDoesNotWaitForEarlierWork) {
 
     auto busy = keepBusy(device, a, b, kBusyBytes);
     ASSERT_NE(busy, nullptr);
+    if (busy->isSignaled()) GTEST_SKIP() << "This driver runs submits at once (a software one)";
     ASSERT_TRUE(texture->upload(0, pixels.size(), pixels.data()));
     EXPECT_FALSE(busy->isSignaled()) << "the upload waited for the copies queued before it";
 

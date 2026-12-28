@@ -2,6 +2,13 @@
 
 ## Bugs (breaking / incorrect behavior)
 
+- [ ] **[Vulkan]** **Validation errors for textures used beyond their `TextureUsage`** (Linux CI's
+      log, 2026-12-28; no test fails): `Texture::upload()` without `copyDst`
+      (`VUID-vkCmdCopyBufferToImage-dstImage-00177`), and textures without a usage a view or the
+      shader-readable layout allows (`VUID-VkImageViewCreateInfo-image-04441`,
+      `VUID-VkImageMemoryBarrier-oldLayout-01211`). The other backends allow both. Also 2D views of
+      cube textures (`VUID-VkImageViewCreateInfo-imageViewType-04973`).
+
 - [x] **[Windows/DirectX]** **v0.24.0's MSAA feature (`RenderPipelineDescriptor::sampleCount`,
       `ColorAttachment::resolveTarget`, commit `2d5732c`) was completely unimplemented on
       DirectX** — that commit's own title said `feat(metal,vulkan)`; no `src/directx/*` file had

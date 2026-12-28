@@ -7,7 +7,7 @@
 
 using namespace systems::leal::campello_gpu;
 
-std::shared_ptr<BufferHandle> systems::leal::campello_gpu::createReadback(DeviceData *deviceData, uint64_t size) {
+auto systems::leal::campello_gpu::createReadback(DeviceData *deviceData, uint64_t size) -> std::shared_ptr<BufferHandle> {
     BufferHandle *handle = createBufferHandle(
         deviceData, size, (BufferUsage)((int)BufferUsage::mapRead | (int)BufferUsage::copyDst), /*counted=*/false);
     if (!handle) return nullptr;
