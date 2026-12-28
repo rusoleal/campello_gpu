@@ -12,62 +12,37 @@ constexpr VkDeviceSize kMaxIdleBytes = 32 * 1024 * 1024;
 constexpr VkDeviceSize kAlignment    = 256;  // any texel block, and optimalBufferCopyOffsetAlignment
 }
 
-void Transfers::init(VkDevice d, VkQueue q, VkCommandPool p, const VkPhysicalDeviceMemoryProperties& memory,
-                     std::mutex* gpuMutex) {
+void Transfers::init(VkDevice d, VkQueue q, const VkPhysicalDeviceMemoryProperties& memory,
+                     std::mutex* gpuMutex, std::shared_ptr<Recycler> r) {
     device = d;
     queue = q;
-    pool = p;
     memoryProperties = &memory;
     mutex = gpuMutex;
+    recycler = std::move(r);
 }
 
-void Transfers::finishThrough(size_t index) {
-    for (size_t i = 0; i <= index; ++i) {
-        Running& r = running.front();
-        completed = r.serial;
-        if (r.cmd) vkFreeCommandBuffers(device, pool, 1, &r.cmd);
-        running.pop_front();
-    }
+void Transfers::finishFirst() {
+    completed = running.front().serial;
+    running.pop_front();
 }
 
 void Transfers::poll() {
     // In order: past the first one still running there is nothing done. A
     // lost device counts as done, it will never get further.
-    while (!running.empty() && vkGetFenceStatus(device, running.front().fence) != VK_NOT_READY) finishThrough(0);
+    while (!running.empty() && running.front().fence->status() != VK_NOT_READY) finishFirst();
 }
 
-uint64_t Transfers::submittedFrame(VkFence ringFence) {
-    running.push_back({++submitted, ringFence, nullptr, VK_NULL_HANDLE});
+uint64_t Transfers::submittedFrame(std::shared_ptr<Recycler::Fence> fence) {
+    running.push_back({++submitted, std::move(fence)});
     return submitted;
 }
 
-void Transfers::reusingFrame(VkFence ringFence) {
-    poll();
-    for (size_t i = running.size(); i-- > 0;) {
-        if (running[i].fence == ringFence) {
-            finishThrough(i);
-            return;
-        }
-    }
-}
-
 uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record) {
-    VkCommandBufferAllocateInfo allocInfo{};
-    allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool        = pool;
-    allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &allocInfo, &cmd) != VK_SUCCESS) return 0;
-
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(device, pool, 1, &cmd);
-        return 0;
-    }
-    auto owned = std::make_shared<Fence>(device, fence);
+    auto fence = recycler->fence();
+    if (!fence) return 0;
+    auto commands = recycler->commands();
+    if (!commands) return 0;
+    const VkCommandBuffer cmd = commands->buffer;
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -80,11 +55,8 @@ uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record) {
     submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers    = &cmd;
-    if (vkQueueSubmit(queue, 1, &submitInfo, fence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(device, pool, 1, &cmd);
-        return 0;
-    }
-    running.push_back({++submitted, fence, std::move(owned), cmd});
+    if (vkQueueSubmit(queue, 1, &submitInfo, fence->fence) != VK_SUCCESS) return 0;
+    running.push_back({++submitted, std::move(fence), std::move(commands)});
     return submitted;
 }
 
@@ -95,14 +67,14 @@ bool Transfers::isDone(uint64_t serial) {
 }
 
 void Transfers::waitFor(uint64_t serial, const char* function) {
-    std::shared_ptr<Fence> fence;
+    std::shared_ptr<Recycler::Fence> fence;
     {
         std::lock_guard<std::mutex> lock(*mutex);
         if (completed < serial) poll();
         if (completed >= serial) return;
-        // Not a ring fence: submit() may reset it while this thread waits.
+        // Not a frame's: it lacks the barrier below.
         for (const Running& r : running) {
-            if (r.serial >= serial && r.owned) { fence = r.owned; break; }
+            if (r.serial >= serial && r.commands) { fence = r.fence; break; }
         }
         if (!fence) {
             // Everything written so far becomes visible to the CPU.
@@ -120,12 +92,12 @@ void Transfers::waitFor(uint64_t serial, const char* function) {
                 poll();
                 return;
             }
-            fence = running.back().owned;
+            fence = running.back().fence;
         }
     }
     {
         detail::WaitScope wait(function);
-        vkWaitForFences(device, 1, &fence->fence, VK_TRUE, UINT64_MAX);
+        fence->wait(UINT64_MAX);
     }
     std::lock_guard<std::mutex> lock(*mutex);
     poll();
@@ -249,7 +221,7 @@ void Transfers::collect() {
 
 void Transfers::shutdown() {
     std::lock_guard<std::mutex> lock(*mutex);
-    if (!running.empty()) finishThrough(running.size() - 1);
+    while (!running.empty()) finishFirst();
     for (auto& [serial, d] : dropped) destroy(d);
     for (auto& d : droppedWhileRecording) destroy(d);
     for (auto& b : blocks) destroyBlock(*b);
@@ -269,5 +241,4 @@ void Transfers::destroy(const Dropped& d) {
     if (d.image)  vkDestroyImage(device, d.image, nullptr);
     if (d.buffer) vkDestroyBuffer(device, d.buffer, nullptr);
     if (d.memory) vkFreeMemory(device, d.memory, nullptr);
-    if (d.fence)  vkDestroyFence(device, d.fence, nullptr);
 }

@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "recycler.hpp"
 
 namespace systems::leal::campello_gpu
 {
@@ -12,7 +13,7 @@ namespace systems::leal::campello_gpu
     struct CommandEncoderHandle
     {
         VkDevice                 device;
-        VkCommandPool            commandPool;
+        std::shared_ptr<Recycler::Commands> commands;  // owns commandBuffer; moved out by finish()
         VkCommandBuffer          commandBuffer;
         VkExtent2D               imageExtent;
         VkSwapchainKHR           swapchain;
@@ -42,8 +43,7 @@ namespace systems::leal::campello_gpu
         
         // GPU timing support
         VkPhysicalDevice         physicalDevice;
-        VkQueryPool              timestampQueryPool;
-        uint32_t                 timestampQueryIndex;
+        std::shared_ptr<Recycler::Timing> timing;  // null: not supported, or finished
         float                    timestampPeriod;
     };
 }

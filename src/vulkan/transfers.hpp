@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "recycler.hpp"
 
 namespace systems::leal::campello_gpu {
 
@@ -47,18 +48,16 @@ namespace systems::leal::campello_gpu {
             VkImage        image = VK_NULL_HANDLE;
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            VkFence        fence = VK_NULL_HANDLE;
         };
 
-        void init(VkDevice device, VkQueue queue, VkCommandPool pool,
-                  const VkPhysicalDeviceMemoryProperties& memory, std::mutex* gpuMutex);
+        void init(VkDevice device, VkQueue queue,
+                  const VkPhysicalDeviceMemoryProperties& memory, std::mutex* gpuMutex,
+                  std::shared_ptr<Recycler> recycler);
 
         // ── Under `mutex` ──
 
-        /// A submission was made that signals `ringFence` when done. Its serial.
-        uint64_t submittedFrame(VkFence ringFence);
-        /// `ringFence` was seen signaled and is about to be reset.
-        void reusingFrame(VkFence ringFence);
+        /// A submission was made that signals `fence` when done. Its serial.
+        uint64_t submittedFrame(std::shared_ptr<Recycler::Fence> fence);
         /// Records with `record`, submits. The serial, or 0 on failure.
         uint64_t run(const std::function<void(VkCommandBuffer)>& record);
         /// run() read `staging` up to `serial` (0: it was not used).
@@ -86,25 +85,17 @@ namespace systems::leal::campello_gpu {
         void shutdown();
 
     private:
-        struct Fence {
-            VkDevice device;
-            VkFence  fence;
-            Fence(VkDevice d, VkFence f) : device(d), fence(f) {}
-            Fence(const Fence&) = delete;
-            ~Fence() { vkDestroyFence(device, fence, nullptr); }
-        };
         struct Running {
-            uint64_t               serial;
-            VkFence                fence;
-            std::shared_ptr<Fence> owned;  // null: a ring fence
-            VkCommandBuffer        cmd = VK_NULL_HANDLE;
+            uint64_t                         serial;
+            std::shared_ptr<Recycler::Fence> fence;
+            std::shared_ptr<Recycler::Commands> commands;  // null: a frame, not from run()
         };
 
         VkDevice      device = VK_NULL_HANDLE;
         VkQueue       queue = VK_NULL_HANDLE;
-        VkCommandPool pool = VK_NULL_HANDLE;
         const VkPhysicalDeviceMemoryProperties* memoryProperties = nullptr;
         std::mutex*   mutex = nullptr;
+        std::shared_ptr<Recycler>    recycler;
 
         uint64_t            submitted = 0;
         uint64_t            completed = 0;
@@ -117,7 +108,7 @@ namespace systems::leal::campello_gpu {
         std::deque<std::pair<uint64_t, Dropped>>   dropped;
 
         void poll();
-        void finishThrough(size_t index);
+        void finishFirst();
         void destroyBlock(StagingBlock& block);
         void destroy(const Dropped& dropped);
         bool idle(const StagingBlock& b) const { return b.writers == 0 && b.lastSerial <= completed; }

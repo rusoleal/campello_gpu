@@ -27,6 +27,7 @@
 #include <campello_gpu/metrics.hpp>
 #include <campello_gpu/buffer.hpp>
 #include <campello_gpu/command_buffer.hpp>
+#include "recycler.hpp"
 #include "transfers.hpp"
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
@@ -255,8 +256,8 @@ namespace systems::leal::campello_gpu {
         VkExtent2D                imageExtent;
         std::vector<VkImage>      swapchainImages;
         std::vector<VkImageView>  swapchainImageViews;
-        // Tracks, per swapchain image, which in-flight-frame fence last
-        // claimed it (VK_NULL_HANDLE = free / never used). The swapchain is
+        // Per swapchain image, the fence of the last submission that drew
+        // into it (null = free / never used). The swapchain is
         // created with more images (see recreateSwapchain()'s minImageCount)
         // than kFramesInFlight ring slots, so vkAcquireNextImageKHR can hand
         // back an image that's still logically owned by an OLDER frame than
@@ -266,25 +267,8 @@ namespace systems::leal::campello_gpu {
         // (command_encoder.cpp) for the actual synchronization; this is the
         // standard "images in flight" extension to the basic frames-in-
         // flight pattern.
-        std::vector<VkFence>      imagesInFlight;
+        std::vector<std::shared_ptr<Recycler::Fence>> imagesInFlight;
         VkSurfaceFormatKHR        surfaceFormat;
-        VkCommandPool             commandPool;
-        // Separate from commandPool so Texture::upload()/download() (which
-        // can run on a background thread, e.g. ImageLoader's worker pool)
-        // never touches the same VkCommandPool the main raster thread's
-        // per-frame Device::createCommandEncoder() uses. VkCommandPool
-        // requires external synchronization for every operation that
-        // touches it, including recording into any command buffer
-        // allocated from it -- sharing one pool across threads meant the
-        // (mostly unlocked, single-threaded-by-design) main render
-        // recording could race a texture upload's own recording, caught
-        // via Vulkan's validation layer as
-        // UNASSIGNED-Threading-MultipleThreads-Write. gpu_mutex still
-        // serializes concurrent texture uploads/downloads against each
-        // other (see their own locking), just no longer needs to also
-        // reason about the main render path.
-        VkCommandPool             uploadCommandPool;
-
         // Frames-in-flight ring. Mirrors the DirectX12 backend's
         // DeviceData::beginFrameRing() design (src/directx/common.hpp) —
         // see Device::submit()'s doc comment in device.cpp for the full
@@ -307,18 +291,6 @@ namespace systems::leal::campello_gpu {
         // descriptor pools/fences/semaphores/retained command buffers.
         static constexpr uint32_t kFramesInFlight = 3;
         VkSemaphore imageAvailableSemaphores[kFramesInFlight] = {};
-        // Chains Device::submit(commandBuffer, externalFence)'s real work into
-        // beginFrameRing()'s own inFlightFences[gen] bookkeeping — see that
-        // overload's use of this array for the full rationale: without it,
-        // a caller-supplied fence (as campello_renderer's per-frame
-        // frameResources[].fence uses for render()'s swapchain path) leaves
-        // inFlightFences[gen] permanently stuck signaled from creation,
-        // so beginFrameRing() reuses imageAvailableSemaphores[gen] for a new
-        // acquire before the previous acquire's wait was ever consumed by a
-        // submission — VUID-vkAcquireNextImageKHR-semaphore-01779, and with
-        // validation layers active, an observed crash inside the validation
-        // layer's own bookkeeping shortly after.
-        VkSemaphore genCompleteSemaphores[kFramesInFlight] = {};
         // Unlike imageAvailableSemaphores (needed *before* acquire tells us
         // which image we got, so it must be indexed by an independent
         // rotating slot), renderFinishedSemaphores is signaled by submit()
@@ -330,10 +302,8 @@ namespace systems::leal::campello_gpu {
         // there is no ring-slot/image mismatch left to reason about. Sized
         // to swapchainImages.size() and (re)created alongside it.
         std::vector<VkSemaphore> renderFinishedSemaphores;
-        // Signaled by Device::submit() when generation i's GPU work
-        // completes. Created already-signaled (VK_FENCE_CREATE_SIGNALED_BIT)
-        // so the first use of each slot needs no wait.
-        VkFence     inFlightFences[kFramesInFlight] = {};
+        // Of the last submission made from each slot; null before the first.
+        std::shared_ptr<Recycler::Fence> inFlightFences[kFramesInFlight];
         // Atomic (not plain uint32_t): written by beginFrameRing() on the
         // main/raster thread, read by createBindGroup() on any thread.
         std::atomic<uint32_t> currentFrameGen{0};
@@ -518,28 +488,14 @@ namespace systems::leal::campello_gpu {
         MemoryPressureCallback memoryPressureCallback;
         std::atomic<MemoryPressureLevel> lastPressureLevel{MemoryPressureLevel::Normal};
 
-        // GPU timestamp query support
-        VkQueryPool timestampQueryPool = VK_NULL_HANDLE;
-        float timestampPeriod = 1.0f;  // From VkPhysicalDeviceLimits, in nanoseconds per tick
+        // From VkPhysicalDeviceLimits.
+        bool  timestampsSupported = false;
+        float timestampPeriod = 1.0f;  // nanoseconds per tick
+        std::shared_ptr<Recycler> recycler;
 
-        // Serializes access to commandPool and graphicsQueue across threads.
-        // VkCommandPool and VkQueue are not thread-safe; all allocate/free/submit
-        // calls must be guarded by this mutex.
+        // Serializes access to graphicsQueue across threads (a VkQueue isn't
+        // thread-safe), and what `transfers` keeps.
         std::mutex gpu_mutex;
-
-        // Command buffers of commandPool waiting to be freed (guarded by
-        // gpu_mutex). A CommandBuffer can be destroyed on any thread (e.g.
-        // when the Fence holding it goes away on a compute thread) while
-        // another thread holds the frame lock and is *recording* into a
-        // command buffer of the same pool -- without gpu_mutex, since
-        // recording is serialized by the frame lock instead. VkCommandPool
-        // requires external synchronization for both, so freeing right
-        // there raced that recording (Adreno: SIGSEGV in
-        // vkFreeCommandBuffers). ~CommandBuffer queues the handle here and
-        // createCommandEncoder() frees the queue while it holds both the
-        // frame lock and gpu_mutex, the only point where no one else can
-        // touch the pool.
-        std::vector<VkCommandBuffer> deferredCommandBufferFrees;
 
         // Upload and download copies, staging memory and the destruction of
         // dropped objects: everything that depends on what the GPU has done.
@@ -566,7 +522,7 @@ namespace systems::leal::campello_gpu {
         //
         // The frames-in-flight ring below (currentFrameGen, descriptorPools,
         // genCommandBuffer, the per-slot fences and
-        // semaphores) and commandPool assume one recording thread: e.g.
+        // semaphores) assume one recording thread: e.g.
         // beginFrameRing() resets descriptorPools[nextGen] after waiting
         // that slot's fence, which is still signaled from its previous use
         // while another thread may be recording into it. With several
@@ -626,9 +582,7 @@ namespace systems::leal::campello_gpu {
         // what keeps a transient GPU-side slowdown (driver/compositor
         // contention, thermal throttling, ...) from stalling the thread
         // that's also servicing input/vsync -- see VulkanDrawBackend's
-        // callers for why that coupling matters. The inFlightFences are
-        // created already-signaled, so a slot's first-ever use waits
-        // instantly instead of needing a "never used" sentinel.
+        // callers for why that coupling matters.
         //
         // Bounded rather than UINT64_MAX: an indefinite wait here (or in
         // the acquire/images-in-flight waits around it — see
@@ -643,33 +597,10 @@ namespace systems::leal::campello_gpu {
         static constexpr uint32_t kInvalidGen = UINT32_MAX;
         uint32_t beginFrameRing(bool mayWait) {
             uint32_t nextGen = (currentFrameGen + 1) % kFramesInFlight;
-            if (inFlightFences[nextGen] != VK_NULL_HANDLE &&
-                vkGetFenceStatus(device, inFlightFences[nextGen]) != VK_SUCCESS) {
+            if (const auto &last = inFlightFences[nextGen]; last && last->status() != VK_SUCCESS) {
                 if (!mayWait) return kInvalidGen;
                 detail::WaitScope wait("Device::createCommandEncoder");
-                VkResult waitResult = vkWaitForFences(device, 1, &inFlightFences[nextGen],
-                                                       VK_TRUE, kWaitTimeoutNs);
-                if (waitResult != VK_SUCCESS) {
-                    return kInvalidGen;
-                }
-            }
-            {
-                // Deliberately NOT resetting inFlightFences[nextGen] here.
-                // The swapchain can have more images than kFramesInFlight
-                // ring slots (e.g. 4 images, 2 slots), so some
-                // imagesInFlight[imageIndex] entry from a couple of frames
-                // ago may alias this exact fence object. beginRenderPass()
-                // (command_encoder.cpp) needs to observe it still in the
-                // SIGNALED state — proven true by the wait just above — to
-                // recognize that stale entry as already-safe rather than
-                // waiting on it again. Resetting it here would destroy that
-                // evidence before beginRenderPass() ever gets to check it,
-                // turning a provably-safe image into a fence wait that can
-                // never be satisfied (nothing will signal this generation's
-                // fence again until Device::submit() runs for THIS frame).
-                // Device::submit() resets it immediately before the
-                // vkQueueSubmit call that will next signal it — see its
-                // comment there.
+                if (last->wait(kWaitTimeoutNs) != VK_SUCCESS) return kInvalidGen;
             }
             // The GPU is now confirmed done with whatever this slot last
             // submitted -- safe to release (frees the command buffer and
@@ -705,23 +636,11 @@ namespace systems::leal::campello_gpu {
      * @brief Per-Fence Vulkan state.
      */
     struct VulkanFenceData {
-        VkDevice device       = VK_NULL_HANDLE;
-        DeviceData* deviceData = nullptr;
-        VkFence  fence        = VK_NULL_HANDLE;
-        // Keeps the last CommandBuffer submitted against this fence alive until
-        // it's safe to release — see Device::submit()'s assignment to this field
-        // for why. Most callers pass encoder->finish()'s result straight into
-        // submit() as a temporary (`device->submit(encoder->finish(), fence)`),
-        // so without this, the CommandBuffer's refcount hits zero and its
-        // destructor runs synchronously right there — calling vkFreeCommandBuffers/
-        // vkDestroyQueryPool on a command buffer vkQueueSubmit only just handed to
-        // the GPU asynchronously (submit() deliberately doesn't
-        // vkQueueWaitIdle — "caller waits on fence"). Reassigning this field on
-        // the next submit() against the same fence is safe specifically because
-        // the whole point of waiting on a frame's fence before reusing its slot
-        // (as every caller already does) is that the GPU is provably done with
-        // whatever this held previously.
-        std::shared_ptr<CommandBuffer> pendingCommandBuffer;
+        std::mutex mutex;  // submit() replaces the fence while another thread may ask
+        /// Of the last submission; null (before the first) counts as signaled.
+        std::shared_ptr<Recycler::Fence> fence;
+        /// The driver refused the last submission: nothing to wait for.
+        bool refused = false;
     };
 
     // Swapchain recreation helper (defined in device.cpp, used by command_encoder.cpp).

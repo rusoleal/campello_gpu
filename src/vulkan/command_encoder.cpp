@@ -76,21 +76,9 @@ CommandEncoder::CommandEncoder(void *pd) {
 
     auto data = (CommandEncoderHandle *)pd;
 
-    // Create timestamp query pool for GPU timing.
-    if (data->physicalDevice != VK_NULL_HANDLE) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(data->physicalDevice, &props);
-        if (props.limits.timestampComputeAndGraphics) {
-            VkQueryPoolCreateInfo queryPoolInfo{};
-            queryPoolInfo.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-            queryPoolInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-            queryPoolInfo.queryCount = 2;
-            if (vkCreateQueryPool(data->device, &queryPoolInfo, nullptr,
-                                  &data->timestampQueryPool) == VK_SUCCESS) {
-                data->timestampPeriod     = props.limits.timestampPeriod;
-                data->timestampQueryIndex = 0;
-            }
-        }
+    if (data->deviceData->timestampsSupported) {
+        data->timing          = data->deviceData->recycler->timing();
+        data->timestampPeriod = data->deviceData->timestampPeriod;
     }
 
     // Begin the command buffer immediately so finish() always has a recording to end,
@@ -101,11 +89,11 @@ CommandEncoder::CommandEncoder(void *pd) {
     vkBeginCommandBuffer(data->commandBuffer, &info);
 
     // Reset query pool and write start timestamp.
-    if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(data->commandBuffer, data->timestampQueryPool, 0, 2);
+    if (data->timing) {
+        vkCmdResetQueryPool(data->commandBuffer, data->timing->pool, 0, 2);
         vkCmdWriteTimestamp(data->commandBuffer,
                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            data->timestampQueryPool, 0);
+                            data->timing->pool, 0);
     }
 }
 
@@ -122,10 +110,6 @@ CommandEncoder::~CommandEncoder() {
         data->deviceData->releaseFrameLock();
     }
     for (VkSemaphore s : data->waitSemaphores) vkDestroySemaphore(data->device, s, nullptr);
-    // Clean up query pool if it wasn't transferred to CommandBuffer
-    if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        vkDestroyQueryPool(data->device, data->timestampQueryPool, nullptr);
-    }
     delete data;
 }
 
@@ -248,22 +232,15 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                     // done via the ring-slot fence — that fence alone doesn't
                     // prove THIS image is free. Wait for its actual owner too.
                     if (imageIndex < data->deviceData->imagesInFlight.size()) {
-                        VkFence owner = data->deviceData->imagesInFlight[imageIndex];
-                        if (owner != VK_NULL_HANDLE) {
+                        // submit() replaces it.
+                        if (const auto owner = data->deviceData->imagesInFlight[imageIndex]) {
                             // Bounded timeout — see DeviceData::beginFrameRing()'s
                             // doc comment. A timeout here just means bailing out
-                            // of this frame rather than hanging indefinitely;
-                            // deliberately not overwriting imagesInFlight[imageIndex]
-                            // below in that case, so the next attempt re-waits on
-                            // the same (still real) owner instead of silently
-                            // dropping track of it.
-                            if (vkWaitForFences(data->device, 1, &owner, VK_TRUE,
-                                                DeviceData::kWaitTimeoutNs) != VK_SUCCESS) {
+                            // of this frame rather than hanging indefinitely.
+                            if (owner->wait(DeviceData::kWaitTimeoutNs) != VK_SUCCESS) {
                                 return nullptr;
                             }
                         }
-                        data->deviceData->imagesInFlight[imageIndex] =
-                            data->deviceData->inFlightFences[data->frameGen];
                     }
                 }
             }
@@ -1383,8 +1360,8 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     auto data = (CommandEncoderHandle *)this->native;
 
     // Write end timestamp before ending command buffer
-    if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(data->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, data->timestampQueryPool, 1);
+    if (data->timing) {
+        vkCmdWriteTimestamp(data->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, data->timing->pool, 1);
     }
 
     if (!data->copiedInto.empty()) {
@@ -1404,13 +1381,13 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
 
     auto cbHandle                = new CommandBufferHandle();
     cbHandle->device             = data->device;
-    cbHandle->commandPool        = data->commandPool;
     cbHandle->deviceData         = data->deviceData;
     // The recording slot now belongs to the command buffer: released when
     // it's submitted, or destroyed unsubmitted.
     cbHandle->holdsFrameLock     = data->holdsFrameLock;
     data->holdsFrameLock         = false;
     cbHandle->commandBuffer      = data->commandBuffer;
+    cbHandle->commands           = std::move(data->commands);
     cbHandle->graphicsQueue      = data->graphicsQueue;
     cbHandle->swapchain          = data->swapchain;
     cbHandle->currentImageIndex  = data->currentImageIndex;
@@ -1432,14 +1409,8 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     data->waitSemaphores.clear();
     
     // Transfer timing data
-    if (data->timestampQueryPool != VK_NULL_HANDLE) {
-        cbHandle->timing = std::make_shared<TimingPool>(data->device, data->timestampQueryPool);
-        cbHandle->timestampPeriod = data->timestampPeriod;
-        cbHandle->queryStartIndex = 0;
-        cbHandle->queryEndIndex = 1;
-        // Null out the encoder's reference so it doesn't get destroyed
-        data->timestampQueryPool = VK_NULL_HANDLE;
-    }
+    cbHandle->timing          = std::move(data->timing);
+    cbHandle->timestampPeriod = data->timestampPeriod;
 
     return std::shared_ptr<CommandBuffer>(new CommandBuffer(cbHandle));
 }

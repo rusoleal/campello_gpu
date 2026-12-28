@@ -36,9 +36,7 @@ namespace systems::leal::campello_gpu {
      *     (CommandBufferHandle::surfacePresents).
      *   Device::submit(cmd): the real submission waits acquireSemaphores[slot]
      *     and signals renderFinished[image] + slotDone[slot]; a chained empty
-     *     submission waits slotDone[slot] and signals slotFence[slot] (the
-     *     same chaining Device::submit(cmd, fence) uses for genCompleteSemaphores,
-     *     because the caller's own fence can't be used for our bookkeeping);
+     *     submission waits slotDone[slot] and signals slotFence[slot];
      *     then vkQueuePresentKHR waits renderFinished[image].
      *
      * renderFinished is per swapchain image (not per slot), for the same
