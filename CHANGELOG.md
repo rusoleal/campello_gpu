@@ -4,6 +4,12 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [0.48.2] - 2026-12-28
+
+### Fixed
+- **Vulkan: a submit with the caller's own fence holds its frame ring slot until its work is done.** `Device::submit(commands, fence)` marked the slot busy (`inFlightFences[gen]`) only for swapchain frames, so off-screen work submitted that way (a paint engine's own passes) left the slot looking free. When the ring came back to it, `beginFrameRing()` reset the slot's descriptor pool and freed its command buffer while the GPU still ran that work (`VUID-vkResetDescriptorPool-descriptorPool-00313`). On a Galaxy Tab S7 FE (Adreno), the descriptor sets allocated again were rewritten while in use, and UI draws sampled the wrong textures for a frame. Every fenced submit now chains the slot's fence and keeps its command buffer, as the DirectX 12 backend already does.
+- Tests: `FrameRing.AFencedOffscreenSubmitHoldsItsSlotUntilDone`, which fails on the Tab without the fix.
+
 ## [0.48.1] - 2026-12-25
 
 ### Fixed
