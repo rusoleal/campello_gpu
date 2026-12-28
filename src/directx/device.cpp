@@ -2067,7 +2067,7 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     // Must run before anything below references renderTargets[frameIndex]
     // (the PRESENT->RENDER_TARGET barrier a few lines down) — see
     // DeviceData::ensureSwapchainSize()'s doc comment.
-    if (!d->ensureSwapchainSize(mayWait)) return nullptr;
+    if (!d->ensureSwapchainSize(mayWait, "Device::createCommandEncoder")) return nullptr;
     if (!mayWait && !d->isDone(d->genFenceValue[(d->currentFrameGen.load() + 1) % DeviceData::kFramesInFlight]))
         return nullptr;
     if (!d->frameLatency.claim(mayWait, "Device::createCommandEncoder")) return nullptr;
@@ -2294,7 +2294,8 @@ std::shared_ptr<TextureView> Device::getSwapchainTextureView() {
     auto* d = static_cast<DeviceData*>(native);
     if (!d->swapChain || !d->rtvHeap) return nullptr;
 
-    d->ensureSwapchainSize(/*mayWait=*/false);  // else createCommandEncoder() resizes
+    // Now, not in createCommandEncoder(): the view is of one of the new buffers.
+    d->ensureSwapchainSize(/*mayWait=*/true, "Device::getSwapchainTextureView");
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvH = d->rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtvH.ptr += d->frameIndex * d->rtvDescSize;

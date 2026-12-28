@@ -136,7 +136,7 @@ struct DeviceData {
     // state and crashing with STATUS_ACCESS_VIOLATION inside this DLL.
     //
     // False if it would have to wait and `mayWait` is false.
-    bool ensureSwapchainSize(bool mayWait) {
+    bool ensureSwapchainSize(bool mayWait, const char* function) {
 #if !CAMPELLO_DX_UWP
         if (!swapChain || !hwnd) return true;
 
@@ -155,7 +155,7 @@ struct DeviceData {
         // fence waits aren't enough (all kFrameCount backbuffers must be
         // free, not just the ring slot about to be reused), so this needs
         // a full GPU idle wait.
-        waitForGpu("Device::createCommandEncoder");
+        waitForGpu(function);
         for (UINT i = 0; i < kFrameCount; ++i) {
             if (renderTargets[i]) {
                 renderTargets[i]->Release();
