@@ -7,6 +7,10 @@ All notable changes to campello_gpu are documented here.
 ### Added
 - **HarmonyOS (build support, not yet run on a device).** The Vulkan backend builds with the OpenHarmony SDK (`ohos.cmake`, API 20): surfaces from an `OHNativeWindow*` through `VK_OHOS_surface`, for both `createDefaultDevice()` and `createSurface()`, and logging to hilog. `OH_NativeBuffer` import isn't implemented: `supportsExternalImage()` returns false. CI compiles it, with the tests, for `arm64-v8a` and `x86_64`.
 
+### Fixed
+- **Vulkan: `Texture::upload()` no longer waits for the GPU.** It submitted its copy and waited for it, and so for everything queued before it. A UI that uploads a changed label every frame did that while holding the frame lock, so a thread drawing something else couldn't start its next frame. The upload now returns once submitted; its staging buffer, command buffer and fence are freed when the copy is done. A second upload of the same texture, and dropping a texture, still wait for an upload that is running. In a city game with 7,000 houses on a Galaxy Tab S7 FE, the whole town went from 28 to 58 fps and the streets from 32 to 49.
+- Tests: `FrameRing.TextureUploadDoesNotWaitForEarlierWork` (fails without the fix), `FrameRing.TextureUploadsAreInOrderWithSubmissions`, `FrameRing.TexturesDroppedRightAfterUploadAreSafe`.
+
 ## [0.48.2] - 2026-12-28
 
 ### Fixed

@@ -13,8 +13,11 @@
 // aren't regression tests for anything backend-specific there.
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <thread>
+#include <vector>
 #include <campello_gpu/device.hpp>
 #include <campello_gpu/command_encoder.hpp>
 #include <campello_gpu/command_buffer.hpp>
@@ -151,6 +154,143 @@ TEST(FrameRing, AFencedOffscreenSubmitHoldsItsSlotUntilDone) {
         fence->wait();
     }
     device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Texture uploads next to running work
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Queues long copies (about 2 GB), so that the GPU is busy for a while.
+std::shared_ptr<Fence> keepBusy(const std::shared_ptr<Device>& device, const std::shared_ptr<Buffer>& a,
+                                const std::shared_ptr<Buffer>& b, uint64_t bytes) {
+    auto encoder = device->createCommandEncoder();
+    auto fence = device->createFence();
+    if (!encoder || !fence) return nullptr;
+    for (int i = 0; i < 16; ++i) {
+        encoder->copyBufferToBuffer(a, 0, b, 0, bytes);
+        encoder->copyBufferToBuffer(b, 0, a, 0, bytes);
+    }
+    device->submit(encoder->finish(), fence);
+    return fence;
+}
+
+constexpr uint64_t kBusyBytes = 64ull << 20;
+constexpr BufferUsage kCopies = static_cast<BufferUsage>(
+    static_cast<int>(BufferUsage::copySrc) | static_cast<int>(BufferUsage::copyDst));
+constexpr TextureUsage kUploaded = static_cast<TextureUsage>(
+    static_cast<int>(TextureUsage::textureBinding) | static_cast<int>(TextureUsage::copySrc) |
+    static_cast<int>(TextureUsage::copyDst));
+
+} // namespace
+
+// Texture::upload() used to wait for its copy, so for everything queued
+// before it. A UI thread that uploads a label every frame, holding the frame
+// lock, then kept every other thread from starting its next frame.
+TEST(FrameRing, TextureUploadDoesNotWaitForEarlierWork) {
+#if !defined(__linux__)  // Android too
+    GTEST_SKIP() << "Vulkan only";
+#endif
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    resetValidationErrorCount();
+    auto a = device->createBuffer(kBusyBytes, kCopies), b = device->createBuffer(kBusyBytes, kCopies);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    auto texture = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, 64, 64, 1, 1, 1, kUploaded);
+    ASSERT_NE(texture, nullptr);
+    std::vector<uint8_t> pixels(64 * 64 * 4, 7);
+
+    auto busy = keepBusy(device, a, b, kBusyBytes);
+    ASSERT_NE(busy, nullptr);
+    ASSERT_TRUE(texture->upload(0, pixels.size(), pixels.data()));
+    EXPECT_FALSE(busy->isSignaled()) << "the upload waited for the copies queued before it";
+
+    std::vector<uint8_t> read(pixels.size());
+    ASSERT_TRUE(texture->download(0, 0, read.data(), read.size()));
+    EXPECT_EQ(read, pixels);
+    device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
+// Uploads of one texture while the GPU is behind: each submission sees the
+// pixels uploaded before it, not older or newer ones.
+TEST(FrameRing, TextureUploadsAreInOrderWithSubmissions) {
+#if defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    GTEST_SKIP() << "Metal writes the pixels at once; the web can't wait here";
+#endif
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    resetValidationErrorCount();
+    constexpr uint32_t kRounds = 12, kSide = 64, kSize = kSide * kSide * 4;
+    auto a = device->createBuffer(kBusyBytes, kCopies), b = device->createBuffer(kBusyBytes, kCopies);
+    auto out = device->createBuffer(uint64_t(kRounds) * kSize, static_cast<BufferUsage>(
+        static_cast<int>(BufferUsage::copyDst) | static_cast<int>(BufferUsage::mapRead)));
+    auto texture = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, kSide, kSide, 1, 1, 1, kUploaded);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(out, nullptr);
+    ASSERT_NE(texture, nullptr);
+
+    ASSERT_NE(keepBusy(device, a, b, kBusyBytes), nullptr);
+    std::shared_ptr<Fence> fence;
+    for (uint32_t round = 0; round < kRounds; ++round) {
+        std::vector<uint8_t> pixels(kSize, uint8_t(200));
+        // Twice in a row: the second upload reuses the staging buffer.
+        ASSERT_TRUE(texture->upload(0, kSize, pixels.data()));
+        std::fill(pixels.begin(), pixels.end(), uint8_t(round + 1));
+        ASSERT_TRUE(texture->upload(0, kSize, pixels.data()));
+        auto encoder = device->createCommandEncoder();
+        ASSERT_NE(encoder, nullptr);
+        encoder->copyTextureToBuffer(texture, 0, 0, out, uint64_t(round) * kSize, kSide * 4);
+        fence = device->createFence();
+        device->submit(encoder->finish(), fence);
+    }
+    fence->wait();
+    std::vector<uint8_t> read(uint64_t(kRounds) * kSize);
+    ASSERT_TRUE(out->download(0, read.size(), read.data()));
+    for (uint32_t round = 0; round < kRounds; ++round) {
+        size_t wrong = 0;
+        for (uint32_t i = 0; i < kSize; ++i) wrong += read[size_t(round) * kSize + i] != uint8_t(round + 1);
+        EXPECT_EQ(wrong, 0u) << "round " << round;
+    }
+    device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
+// Textures dropped while their upload is still queued: neither the image nor
+// the staging buffer may go before the copy is done.
+TEST(FrameRing, TexturesDroppedRightAfterUploadAreSafe) {
+#if defined(__EMSCRIPTEN__)
+    GTEST_SKIP() << "the web can't wait here";
+#endif
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    resetValidationErrorCount();
+    {
+        auto a = device->createBuffer(kBusyBytes, kCopies), b = device->createBuffer(kBusyBytes, kCopies);
+        ASSERT_NE(a, nullptr);
+        ASSERT_NE(b, nullptr);
+        std::vector<uint8_t> pixels(64 * 64 * 4, 9);
+        for (int round = 0; round < 4; ++round) {
+            ASSERT_NE(keepBusy(device, a, b, kBusyBytes), nullptr);
+            std::vector<std::shared_ptr<Texture>> textures;
+            for (int i = 0; i < 16; ++i) {
+                auto t = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, 64, 64, 1, 1, 1, kUploaded);
+                ASSERT_NE(t, nullptr);
+                ASSERT_TRUE(t->upload(0, pixels.size(), pixels.data()));
+                if (i % 2) textures.push_back(t);  // the others go at once
+            }
+        }
+        // One left uploading when the device goes.
+        ASSERT_NE(keepBusy(device, a, b, kBusyBytes), nullptr);
+        auto last = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, 64, 64, 1, 1, 1, kUploaded);
+        ASSERT_TRUE(last->upload(0, pixels.size(), pixels.data()));
+        device->waitForIdle();
+    }
+    device.reset();
     EXPECT_EQ(validationErrorCount(), 0u);
 }
 

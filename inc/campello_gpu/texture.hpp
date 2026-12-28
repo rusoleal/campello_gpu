@@ -98,6 +98,9 @@ namespace systems::leal::campello_gpu
          * within the texture's backing storage. For most use-cases `offset` is 0 and
          * `length` equals the full texture size.
          *
+         * `data` can be reused as soon as this returns. The GPU may still be
+         * copying then; work submitted later sees the new pixels.
+         *
          * @param offset Byte offset within the texture storage.
          * @param length Number of bytes to write.
          * @param data   Pointer to the source pixel data.

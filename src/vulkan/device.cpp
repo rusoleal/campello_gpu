@@ -525,6 +525,14 @@ Device::~Device()
         for (auto& cb : deviceData->genCommandBuffer)
             cb.reset();
 
+        {
+            std::vector<std::shared_ptr<Buffer>> done;
+            {
+                std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+                deviceData->collectUploads(done);
+            }
+        }
+
         // Same proof of GPU completion covers every ring slot's queued
         // Texture/TextureView destroys too -- flush all of them now
         // rather than leaking whatever a destructor deferred but never
@@ -3093,8 +3101,10 @@ std::shared_ptr<CommandEncoder> Device::createCommandEncoder() {
     info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     info.commandBufferCount = 1;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    std::vector<std::shared_ptr<Buffer>> doneUploads;  // released outside gpu_mutex
     {
         std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+        deviceData->collectUploads(doneUploads);
         // This thread holds the frame lock (no one is recording) and
         // gpu_mutex: free the command buffers destroyed meanwhile (see
         // DeviceData::deferredCommandBufferFrees).

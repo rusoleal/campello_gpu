@@ -21,6 +21,7 @@ Texture::Texture(void *pd) {
 
 Texture::~Texture() {
     auto handle = (TextureHandle *)native;
+    std::vector<std::shared_ptr<Buffer>> doneUploads;  // released outside gpu_mutex
 
     // Phase 2: Update memory tracking
     if (handle->deviceData) {
@@ -28,6 +29,15 @@ Texture::~Texture() {
         handle->deviceData->textureBytes.fetch_sub(handle->allocatedSize);
     }
 
+    // An upload still running writes to the image: a frame slot's fence proves
+    // nothing about it when no frame was submitted since.
+    if (handle->deviceData && handle->buffer) {
+        std::vector<std::shared_ptr<Buffer>> done;
+        std::lock_guard<std::mutex> lock(handle->deviceData->gpu_mutex);
+        handle->deviceData->collectUploads(done, handle->buffer.get());
+        doneUploads = std::move(done);
+    }
+    doneUploads.clear();
     handle->buffer = nullptr;
 
     // Deferred, not immediate: this destructor can run while the GPU is
@@ -66,6 +76,14 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     // externally); download() still works since it allocates its own
     // readback buffer independent of `handle->buffer`.
     if (!handle->buffer) return false;
+
+    // The previous upload may still be reading the staging buffer.
+    std::vector<std::shared_ptr<Buffer>> doneUploads;  // released outside gpu_mutex
+    if (handle->deviceData) {
+        std::lock_guard<std::mutex> lock(handle->deviceData->gpu_mutex);
+        handle->deviceData->collectUploads(doneUploads, handle->buffer.get());
+    }
+    doneUploads.clear();
 
     // Write data into the host-visible staging buffer.
     if (!handle->buffer->upload(offset, length, data)) return false;
@@ -110,10 +128,11 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image               = handle->image;
     barrier.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, handle->mipLevels, 0, 1 };
-    barrier.srcAccessMask       = 0;
+    barrier.srcAccessMask       = VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+    // All stages: earlier frames may still be reading the old pixels.
     vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
 
@@ -155,16 +174,16 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,  // nobody waits for the fence
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
     handle->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     vkEndCommandBuffer(cmd);
 
-    // Submit and wait synchronously.
+    // Submit; collectUploads() frees everything once the copy is done.
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence;
@@ -175,10 +194,18 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     submitInfo.pCommandBuffers    = &cmd;
     // Still holding the single lock acquired at the top of this function —
     // see its comment for why the whole sequence must stay serialized.
-    vkQueueSubmit(handle->graphicsQueue, 1, &submitInfo, fence);
-    vkWaitForFences(handle->device, 1, &fence, VK_TRUE, UINT64_MAX);
-    vkDestroyFence(handle->device, fence, nullptr);
-    vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &cmd);
+    if (vkQueueSubmit(handle->graphicsQueue, 1, &submitInfo, fence) != VK_SUCCESS) {
+        vkDestroyFence(handle->device, fence, nullptr);
+        vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &cmd);
+        return false;
+    }
+    if (handle->deviceData) {
+        handle->deviceData->pendingUploads.push_back({fence, cmd, handle->buffer});
+    } else {
+        vkWaitForFences(handle->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(handle->device, fence, nullptr);
+        vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &cmd);
+    }
 
     return true;
 }

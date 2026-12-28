@@ -25,6 +25,7 @@
 #define LOG_ERROR(fmt, ...) std::fprintf(stderr, "[campello_gpu] " fmt "\n", ##__VA_ARGS__)
 #endif
 #include <campello_gpu/metrics.hpp>
+#include <campello_gpu/buffer.hpp>
 #include <campello_gpu/command_buffer.hpp>
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <campello_gpu/platform/linux_dmabuf.hpp>
@@ -571,6 +572,37 @@ namespace systems::leal::campello_gpu {
         // frame lock and gpu_mutex, the only point where no one else can
         // touch the pool.
         std::vector<VkCommandBuffer> deferredCommandBufferFrees;
+
+        // Texture uploads the GPU may still be copying. Texture::upload()
+        // submits and returns: waiting there would wait for everything queued
+        // before it, while the caller usually holds the frame lock. The queue
+        // runs submissions in order and the upload ends with a barrier, so
+        // later work sees the new pixels. The staging buffer, command buffer
+        // and fence stay here until the copy is done. Guarded by gpu_mutex.
+        struct PendingUpload {
+            VkFence                 fence = VK_NULL_HANDLE;
+            VkCommandBuffer         cmd   = VK_NULL_HANDLE;
+            std::shared_ptr<Buffer> staging;
+        };
+        std::vector<PendingUpload> pendingUploads;
+
+        /// Moves finished uploads' staging buffers into `done` (release them
+        /// after gpu_mutex) and frees the rest. With `mustFinish`, waits for
+        /// the uploads from that staging buffer. Caller holds gpu_mutex.
+        void collectUploads(std::vector<std::shared_ptr<Buffer>>& done,
+                            const Buffer* mustFinish = nullptr) {
+            bool running = false;  // uploads finish in order: past the first one still running, no need to ask
+            for (size_t i = 0; i < pendingUploads.size();) {
+                PendingUpload& u = pendingUploads[i];
+                if (mustFinish && u.staging.get() == mustFinish)
+                    vkWaitForFences(device, 1, &u.fence, VK_TRUE, UINT64_MAX);
+                else if (running || vkGetFenceStatus(device, u.fence) == VK_NOT_READY) { running = true; ++i; continue; }  // a lost device counts as done
+                vkDestroyFence(device, u.fence, nullptr);
+                vkFreeCommandBuffers(device, uploadCommandPool, 1, &u.cmd);
+                done.push_back(std::move(u.staging));
+                pendingUploads.erase(pendingUploads.begin() + i);
+            }
+        }
 
 #ifdef __ANDROID__
         // AHardwareBuffer import (Device::copyAHardwareBufferToTexture(),
