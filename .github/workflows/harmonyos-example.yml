@@ -1,0 +1,58 @@
+name: HarmonyOS example
+
+# Builds examples/harmonyos into an unsigned package (HAP), to sign and
+# install on a device. Its own workflow because of the size of the tools:
+# only when something the example uses changes.
+on:
+  push:
+    paths:
+      - 'examples/harmonyos/**'
+      - 'src/pi/**'
+      - 'src/vulkan/**'
+      - 'inc/**'
+      - 'CMakeLists.txt'
+      - 'ohos.cmake'
+      - '.github/workflows/harmonyos-example.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hap:
+    name: Unsigned HAP (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Huawei's command line tools (hvigor, ohpm and the HarmonyOS SDK). Huawei
+      # only offers them after a login; this action takes them from a
+      # third-party mirror, so nothing secret (signing keys) belongs in this job.
+      - name: Set up the HarmonyOS command line tools
+        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721  # v2
+        with:
+          version: 6.1.1.280
+
+      - name: Build
+        working-directory: examples/harmonyos
+        run: |
+          export DEVECO_SDK_HOME="$HOS_SDK_HOME"
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+
+      - name: Check the package
+        working-directory: examples/harmonyos/entry/build/default/outputs/default
+        run: |
+          ls -l
+          unzip -l entry-default-unsigned.hap | tee contents.txt
+          grep -q "libs/arm64-v8a/libtriangle.so" contents.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harmonyos-triangle
+          path: examples/harmonyos/entry/build/default/outputs/default/entry-default-unsigned.hap
+          if-no-files-found: error

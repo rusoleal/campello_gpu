@@ -1,0 +1,6 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "A triangle drawn with campello_gpu" },
+    { "name": "ability_label", "value": "Campello Triangle" }
+  ]
+}

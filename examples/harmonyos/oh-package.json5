@@ -1,0 +1,10 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "campello_gpu_triangle",
+  "version": "1.0.0",
+  "description": "campello_gpu triangle for HarmonyOS",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {}
+}
