@@ -5,6 +5,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "recycler.hpp"
+#include "lane.hpp"
 
 namespace systems::leal::campello_gpu
 {
@@ -20,7 +21,9 @@ namespace systems::leal::campello_gpu
         VkQueue                  graphicsQueue;
         VkSemaphore              imageAvailableSemaphore;
         VkSemaphore              renderFinishedSemaphore;
-        uint32_t                 frameGen = 0; ///< Frames-in-flight ring slot — see DeviceData::beginFrameRing().
+        std::shared_ptr<Lane>    lane;          ///< Its thread's; `slot` of it.
+        uint32_t                 slot = 0;
+        uint64_t                 recording = 0; ///< Transfers::beginRecording(); 0 once over or handed to the command buffer.
         std::vector<VkImage>     swapchainImages;
         std::vector<VkImageView> swapchainImageViews;
         uint32_t                 currentImageIndex;       ///< Set by beginRenderPass after acquire.

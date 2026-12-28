@@ -136,19 +136,28 @@ namespace systems::leal::campello_gpu
         // ------------------------------------------------------------------
 
         /**
-         * @brief Keeps compiled compute pipelines in `directory`, so a later
-         * run (or another device) loads them instead of compiling them again.
+         * @brief Keeps compiled pipelines in `directory`, so a later run (or
+         * another device) loads them instead of compiling them again. Call it
+         * before making pipelines.
          *
          * Some drivers compile a pipeline when it is made, and take long: an
          * Intel Iris 550 on Direct3D 12 took about 0.55 s for each, however
-         * small its shader. With a directory set, `createComputePipeline()`
-         * looks for the driver's compiled blob there first, named by a hash
+         * small its shader. Others compile it the first time something new is
+         * drawn, and that frame is late.
+         *
+         * Direct3D 12: with a directory set, `createComputePipeline()` looks
+         * for the driver's compiled blob there first, named by a hash
          * of the shader and the pipeline layout, and saves it after making
-         * one. A blob the driver refuses (another driver or GPU) is replaced.
+         * one. Vulkan: render, compute and ray tracing pipelines, in one file
+         * per GPU and driver version, read here and saved on a thread of its
+         * own about 2 s after the last new pipeline (while the app makes
+         * command encoders or calls `processEvents()`), and with the device.
+         *
+         * Data the driver refuses (another driver or GPU) is replaced.
          * The directory is created if missing; files are written whole
          * (a temporary one renamed), so devices in several processes may share it.
          *
-         * Direct3D 12 only, for now; Metal, Vulkan and WebGPU ignore it.
+         * Metal (the system keeps them itself) and WebGPU ignore it.
          * Empty (the default): nothing is kept.
          *
          * **Non-blocking.**
@@ -596,7 +605,7 @@ namespace systems::leal::campello_gpu
          * calls are serialized internally. `target` is left in the layout for
          * sampling. It must not be drawn by another thread while this writes it.
          *
-         * **Non-blocking.**
+         * **Blocking**: may wait for the GPU.
          *
          * @param source      The buffer; it must have been allocated with
          *                    `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE`.
@@ -819,6 +828,11 @@ namespace systems::leal::campello_gpu
          * Create one encoder per frame (or per submit). Record render/compute passes
          * and copy commands, then call `finish()` to get the `CommandBuffer` and
          * `submit()` to execute it.
+         *
+         * Several threads may each record with an encoder of their own at the
+         * same time. What one of them draws or writes, another may use in
+         * work it submits after that was submitted.
+         * **Not on Direct3D 12 yet**: record on one thread at a time there.
          *
          * **Blocking**: may wait for the GPU to finish an earlier submit when
          * too many are still running, and for the device's own window, if it has one.

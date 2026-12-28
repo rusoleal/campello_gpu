@@ -21,16 +21,8 @@ CommandBuffer::~CommandBuffer() {
     }
     for (auto rp : data->transientRenderPasses)
         vkDestroyRenderPass(data->device, rp, nullptr);
-    // Finished but never submitted: give up the recording slot (after
-    // gpu_mutex is released; see DeviceData::acquireFrameLock()).
-    if (data->holdsFrameLock && data->deviceData) {
-        data->holdsFrameLock = false;
-        {
-            std::lock_guard<std::mutex> lock(data->deviceData->gpu_mutex);
-            data->deviceData->transfers.endRecording();
-        }
-        data->deviceData->releaseFrameLock();
-    }
+    // Finished but never submitted.
+    if (data->deviceData) data->deviceData->endRecording(data->recording, data->lane, data->holdsFrameLock);
     delete data;
 }
 

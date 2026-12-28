@@ -1,3 +1,4 @@
+#include <utility>
 #include <cassert>
 #include <cstring>
 #include <algorithm>
@@ -100,15 +101,9 @@ CommandEncoder::CommandEncoder(void *pd) {
 
 CommandEncoder::~CommandEncoder() {
     auto data = (CommandEncoderHandle *)this->native;
-    // Never finished: give up the recording slot (see DeviceData::acquireFrameLock()).
-    if (data->holdsFrameLock && data->deviceData) {
-        data->holdsFrameLock = false;
-        {
-            std::lock_guard<std::mutex> lock(data->deviceData->gpu_mutex);
-            data->deviceData->transfers.endRecording();
-        }
-        data->deviceData->releaseFrameLock();
-    }
+    // Never finished.
+    data->commands.reset();
+    if (data->deviceData) data->deviceData->endRecording(data->recording, data->lane, data->holdsFrameLock);
     for (VkSemaphore s : data->waitSemaphores) vkDestroySemaphore(data->device, s, nullptr);
     delete data;
 }
@@ -440,7 +435,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
     const bool depthLoaded = descriptor.depthStencilAttachment.has_value() &&
                              (descriptor.depthStencilAttachment->depthLoadOp == LoadOp::load ||
                               descriptor.depthStencilAttachment->depthReadOnly);
-    const VkImageLayout depthStartLayout = depthLoaded && depthOwner ? depthOwner->currentLayout
+    const VkImageLayout depthStartLayout = depthLoaded && depthOwner ? depthOwner->currentLayout.load()
                                                                      : VK_IMAGE_LAYOUT_UNDEFINED;
     if (descriptor.depthStencilAttachment.has_value() && descriptor.depthStencilAttachment->view &&
         !descriptor.depthStencilAttachment->depthReadOnly) {
@@ -560,11 +555,12 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                 // A stencil load also keeps the image's contents.
                 const bool keepContents = depthOps.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
                                           depthOps.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-                depthOps.initialLayout = keepContents && depthOwner ? depthOwner->currentLayout
+                depthOps.initialLayout = keepContents && depthOwner ? depthOwner->currentLayout.load()
                                                                     : VK_IMAGE_LAYOUT_UNDEFINED;
             }
             const RenderPassKey rpKey{colorFormat, depthFormat, colorLoadOp, finalLayout,
                                        colorSampleCount, resolveFormat, extraColorFormats, depthOps};
+            std::unique_lock<std::mutex> cacheLock(data->deviceData->cacheMutex);
             auto& rpCache = data->deviceData->offscreenRenderPassCache;
             auto  rpIt    = rpCache.find(rpKey);
             if (rpIt != rpCache.end()) {
@@ -574,6 +570,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                                       colorSampleCount, resolveFormat, extraColorFormats, depthOps);
                 rpCache.emplace(rpKey, rp);
             }
+            cacheLock.unlock();
 
             std::vector<VkImageView> attachments(3 + extraColorFormats.size());
             // The view handles behind `attachments`, null for a swapchain image.
@@ -626,6 +623,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                     key.attachments.push_back({vh->ownerTexture->vkUsage, vh->ownerTexture->vkFlags,
                                                vh->width, vh->height, vh->layerCount, vh->format});
                 }
+                std::lock_guard<std::mutex> fbLock(data->deviceData->cacheMutex);
                 auto &fbCache = data->deviceData->imagelessFramebufferCache;
                 auto  fbIt    = fbCache.find(key);
                 if (fbIt == fbCache.end()) {
@@ -1146,7 +1144,7 @@ void CommandEncoder::copyTextureToBuffer(
     // Restore previous layout (promote UNDEFINED → GENERAL so content is preserved).
     VkImageLayout restoreLayout = (texH->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
                                   ? VK_IMAGE_LAYOUT_GENERAL
-                                  : texH->currentLayout;
+                                  : texH->currentLayout.load();
     barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barrier.newLayout     = restoreLayout;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1216,7 +1214,7 @@ void CommandEncoder::copyTextureToTexture(
     // left ready to sample (see layoutAfterCopy()).
     VkImageLayout srcRestore = (srcH->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
                                ? VK_IMAGE_LAYOUT_GENERAL
-                               : srcH->currentLayout;
+                               : srcH->currentLayout.load();
 
     barriers[0].oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barriers[0].newLayout     = srcRestore;
@@ -1267,7 +1265,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
         // and tripping VUID-VkImageMemoryBarrier-oldLayout-01197).
         VkImageMemoryBarrier srcBarrier{};
         srcBarrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        srcBarrier.oldLayout           = (mip == 1) ? texH->currentLayout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        srcBarrier.oldLayout           = (mip == 1) ? texH->currentLayout.load() : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         srcBarrier.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         srcBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         srcBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1382,16 +1380,17 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     auto cbHandle                = new CommandBufferHandle();
     cbHandle->device             = data->device;
     cbHandle->deviceData         = data->deviceData;
-    // The recording slot now belongs to the command buffer: released when
-    // it's submitted, or destroyed unsubmitted.
-    cbHandle->holdsFrameLock     = data->holdsFrameLock;
-    data->holdsFrameLock         = false;
+    // The recording now belongs to the command buffer: over when it's
+    // submitted, or destroyed unsubmitted.
+    cbHandle->recording          = std::exchange(data->recording, uint64_t(0));
+    cbHandle->holdsFrameLock     = std::exchange(data->holdsFrameLock, false);
     cbHandle->commandBuffer      = data->commandBuffer;
     cbHandle->commands           = std::move(data->commands);
     cbHandle->graphicsQueue      = data->graphicsQueue;
     cbHandle->swapchain          = data->swapchain;
     cbHandle->currentImageIndex  = data->currentImageIndex;
-    cbHandle->frameGen           = data->frameGen;
+    cbHandle->lane               = data->lane;
+    cbHandle->slot               = data->slot;
     // Only true once vkAcquireNextImageKHR actually signaled the acquire
     // semaphore for THIS command buffer — see the swapchainImageAcquired
     // comment in beginRenderPass() above. A bare `swapchain != VK_NULL_HANDLE`

@@ -37,6 +37,8 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/common/wait_diagnostics.cpp
     src/vulkan/fence.cpp
     src/vulkan/transfers.cpp
+    src/vulkan/lane.cpp
+    src/vulkan/pipeline_cache.cpp
 )
 
 # vulkan_ohos.h (VK_OHOS_surface) is behind this define.

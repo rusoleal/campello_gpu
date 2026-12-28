@@ -10,6 +10,7 @@ BindGroup::BindGroup(void *pd) {
 BindGroup::~BindGroup() {
     auto data = (BindGroupHandle *)native;
     if (data->ownerDevice != VK_NULL_HANDLE && data->ownerPool != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(*data->ownerMutex);
         vkFreeDescriptorSets(data->ownerDevice, data->ownerPool,
                              1, &data->descriptorSet);
     }

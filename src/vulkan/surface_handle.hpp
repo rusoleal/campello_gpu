@@ -110,6 +110,7 @@ namespace systems::leal::campello_gpu {
 
         // Surface::setNextPresentId(): the id for the next schedulePresent().
         uint32_t          nextPresentId = 0;
+        uint64_t          nextPresentTime = 0;  ///< Surface::setNextPresentTime()
 
 #ifdef __ANDROID__
         ANativeWindow* window = nullptr;  ///< ANativeWindow_acquire()'d.
@@ -129,6 +130,7 @@ namespace systems::leal::campello_gpu {
         uint32_t image = 0;
         uint32_t slot  = 0;
         uint32_t presentId = 0;  ///< VK_GOOGLE_display_timing presentID (0 = none)
+        uint64_t presentTime = 0;  ///< not before it, steady_clock ns (0 = as soon as possible)
     };
 
     /**
@@ -136,15 +138,17 @@ namespace systems::leal::campello_gpu {
      *        Surface presents (see SurfaceData's doc comment).
      *
      * appendSurfaceSubmitSync() adds the wait/signal semaphores to the real
-     * submission. completeSurfacePresents() must be called right after that
+     * submission. finishSurfaceSubmits() must be called right after that
      * vkQueueSubmit, still under gpu_mutex: it chains the slot-fence
-     * submissions and presents every surface in one vkQueuePresentKHR call.
+     * submissions. Then presentSurfaces(), on DeviceData::presentQueue under
+     * its lock, presents every surface in one vkQueuePresentKHR call.
+     * surfaceSubmitFailed() instead of both when the driver refused.
      */
     void appendSurfaceSubmitSync(const std::vector<SurfacePresent>& presents,
                                  std::vector<VkSemaphore>& waits,
                                  std::vector<VkPipelineStageFlags>& waitStages,
                                  std::vector<VkSemaphore>& signals);
-    void completeSurfacePresents(VkQueue queue,
-                                 const std::vector<SurfacePresent>& presents,
-                                 bool submitSucceeded);
+    void finishSurfaceSubmits(VkQueue queue, const std::vector<SurfacePresent>& presents);
+    void presentSurfaces(VkQueue queue, const std::vector<SurfacePresent>& presents);
+    void surfaceSubmitFailed(const std::vector<SurfacePresent>& presents);
 }

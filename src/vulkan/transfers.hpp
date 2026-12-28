@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "recycler.hpp"
@@ -23,8 +24,11 @@ namespace systems::leal::campello_gpu {
      *  - staging memory for uploads, reused once the GPU has read it;
      *  - dropped objects, destroyed once no submission can use them.
      *
-     * `mutex` is DeviceData::gpu_mutex. Only waitFor() waits, and never
-     * while holding it: other threads keep submitting meanwhile.
+     * What it keeps has a lock of its own, held for moments only: whoever
+     * uploads or drops something doesn't wait for a thread that is busy with
+     * the queue. The queue itself is under `queueMutex`, DeviceData::gpu_mutex,
+     * always taken before the other. Only waitFor() waits for the GPU, and
+     * holds neither meanwhile.
      */
     class Transfers {
     public:
@@ -48,31 +52,36 @@ namespace systems::leal::campello_gpu {
             VkImage        image = VK_NULL_HANDLE;
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkFramebuffer  framebuffer = VK_NULL_HANDLE;
         };
 
         void init(VkDevice device, VkQueue queue,
-                  const VkPhysicalDeviceMemoryProperties& memory, std::mutex* gpuMutex,
+                  const VkPhysicalDeviceMemoryProperties& memory, std::mutex* queueMutex,
                   std::shared_ptr<Recycler> recycler);
 
-        // ── Under `mutex` ──
+        // ── The caller holds `queueMutex` ──
 
         /// A submission was made that signals `fence` when done. Its serial.
         uint64_t submittedFrame(std::shared_ptr<Recycler::Fence> fence);
         /// Records with `record`, submits. The serial, or 0 on failure.
-        uint64_t run(const std::function<void(VkCommandBuffer)>& record);
+        /// `signals`: receives the fence of the submission.
+        uint64_t run(const std::function<void(VkCommandBuffer)>& record,
+                     std::shared_ptr<Recycler::Fence>* signals = nullptr);
+
+        // ── From any thread, with or without `queueMutex` ──
+
         /// run() read `staging` up to `serial` (0: it was not used).
         void release(Staging staging, uint64_t serial);
-        /// Command buffers being recorded (or not submitted yet) may use
-        /// objects dropped now: those wait until all of them are over.
-        void beginRecording() { ++recordings; }
-        void endRecording();
-        uint64_t lastSubmitted() const { return submitted; }
-
-        // ── Takes `mutex` ──
-
+        /// A command buffer is being recorded, until endRecording() with the
+        /// id: right after its submission, or when it's given up. It may use
+        /// objects dropped meanwhile, which wait for it.
+        uint64_t beginRecording();
+        void endRecording(uint64_t id);
+        uint64_t lastSubmitted();
         /// Never waits.
         bool isDone(uint64_t serial);
-        /// Blocks until `serial` is done. `function`: see WaitScope.
+        /// Blocks until `serial` is done. `function`: see WaitScope. Takes
+        /// `queueMutex`: not while holding it. The same for waitForAll().
         void waitFor(uint64_t serial, const char* function);
         /// Everything submitted so far.
         void waitForAll(const char* function);
@@ -94,17 +103,20 @@ namespace systems::leal::campello_gpu {
         VkDevice      device = VK_NULL_HANDLE;
         VkQueue       queue = VK_NULL_HANDLE;
         const VkPhysicalDeviceMemoryProperties* memoryProperties = nullptr;
-        std::mutex*   mutex = nullptr;
+        std::mutex*   queueMutex = nullptr;
+        std::mutex    mutex;  // everything below
         std::shared_ptr<Recycler>    recycler;
 
         uint64_t            submitted = 0;
         uint64_t            completed = 0;
         std::deque<Running> running;
-        uint32_t            recordings = 0;
+        uint64_t            lastRecording = 0;
+        std::set<uint64_t>  recordings;  // not over yet
 
         std::vector<std::unique_ptr<StagingBlock>> blocks;
         StagingBlock*                              current = nullptr;
-        std::vector<Dropped>                       droppedWhileRecording;
+        // With the last recording begun by then: any up to it may use them.
+        std::deque<std::pair<uint64_t, Dropped>>   droppedWhileRecording;
         std::deque<std::pair<uint64_t, Dropped>>   dropped;
 
         void poll();

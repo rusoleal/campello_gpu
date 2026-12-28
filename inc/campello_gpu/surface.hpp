@@ -225,7 +225,8 @@ namespace systems::leal::campello_gpu
          *        0, the default, presents as soon as the GPU is done. For
          *        the next present only.
          *
-         * Metal only (`presentDrawable:atTime:`); ignored elsewhere for now.
+         * Metal (`presentDrawable:atTime:`) and Vulkan where
+         * `supportsPresentTiming()` (Android); ignored elsewhere for now.
          *
          * **Non-blocking.**
          */

@@ -5,6 +5,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "recycler.hpp"
+#include "lane.hpp"
 #include "surface_handle.hpp"
 
 namespace systems::leal::campello_gpu {
@@ -20,7 +21,9 @@ namespace systems::leal::campello_gpu {
         VkQueue         graphicsQueue;
         VkSwapchainKHR  swapchain;
         uint32_t        currentImageIndex;
-        uint32_t        frameGen = 0; ///< Frames-in-flight ring slot — see DeviceData::beginFrameRing().
+        std::shared_ptr<Lane> lane;       ///< See CommandEncoderHandle.
+        uint32_t        slot = 0;
+        uint64_t        recording = 0;
         bool            hasSwapchain; ///< False if the pass did not render to the swapchain.
         /// Surface images to present after this buffer's submission
         /// (Surface::schedulePresent()); independent of hasSwapchain, which is the

@@ -28,7 +28,9 @@
 #include <campello_gpu/buffer.hpp>
 #include <campello_gpu/command_buffer.hpp>
 #include "recycler.hpp"
+#include "pipeline_cache.hpp"
 #include "transfers.hpp"
+#include "lane.hpp"
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
@@ -59,8 +61,9 @@ namespace systems::leal::campello_gpu {
      * falls back to VK_PRESENT_MODE_FIFO_KHR (the only present mode every
      * Vulkan-conformant surface is required to support).
      *
-     * Both Vulkan swapchain call sites request MAILBOX here as the
-     * deliberate default — see the CHANGELOG entry this shipped alongside.
+     * The device's own swapchain requests MAILBOX here as the deliberate
+     * default (a Surface on Android doesn't: see kSurfacePresentMode in
+     * surface.cpp) — see the CHANGELOG entry this shipped alongside.
      * On a real device (Galaxy Tab S7 FE, Adreno 642L, traditional render
      * pass fallback) this removed the entire `vkAcquireNextImageKHR` /
      * "images in flight" fence wait cost (measured ~10ms/frame average,
@@ -269,29 +272,11 @@ namespace systems::leal::campello_gpu {
         // flight pattern.
         std::vector<std::shared_ptr<Recycler::Fence>> imagesInFlight;
         VkSurfaceFormatKHR        surfaceFormat;
-        // Frames-in-flight ring. Mirrors the DirectX12 backend's
-        // DeviceData::beginFrameRing() design (src/directx/common.hpp) —
-        // see Device::submit()'s doc comment in device.cpp for the full
-        // rationale. Vulkan requires distinct semaphores per in-flight
-        // frame: reusing one while a previous submission that used it
-        // hasn't been waited on is invalid, hence per-slot arrays instead
-        // of the single pair this used to be.
-        // 3 (not 2): with the swapchain's own minImageCount also forced to
-        // 3 (see recreateSwapchain()'s doc comment), matching depths lets
-        // the CPU get a full swapchain-image's worth of slack ahead of the
-        // GPU before beginFrameRing() ever blocks it — found reducing the
-        // real, measured CPU-side wait in CommandEncoder::beginRenderPass()
-        // (the "images in flight" fence wait — see its doc comment) on a
-        // real device (Galaxy Tab S7 FE, Adreno 642L, Vulkan 1.1 traditional
-        // render pass path): that wait is coupled to how far the GPU has
-        // fallen behind the CPU's submission rate, and one more ring slot
-        // gives the GPU a full extra frame to catch up before the CPU is
-        // forced to stop and wait for it, at the cost of one more frame of
-        // input-to-display latency and one more generation's worth of
-        // descriptor pools/fences/semaphores/retained command buffers.
-        static constexpr uint32_t kFramesInFlight = 3;
-        VkSemaphore imageAvailableSemaphores[kFramesInFlight] = {};
-        // Unlike imageAvailableSemaphores (needed *before* acquire tells us
+        // One per thread that records: see Lane and laneOfThisThread().
+        std::mutex                         lanesMutex;
+        std::vector<std::shared_ptr<Lane>> lanes;
+        std::weak_ptr<Lane>                lastLane;  // of the last encoder made
+        // Unlike Lane::Slot::imageAvailable (needed *before* acquire tells us
         // which image we got, so it must be indexed by an independent
         // rotating slot), renderFinishedSemaphores is signaled by submit()
         // and waited on by present() -- both AFTER the image index is
@@ -302,42 +287,12 @@ namespace systems::leal::campello_gpu {
         // there is no ring-slot/image mismatch left to reason about. Sized
         // to swapchainImages.size() and (re)created alongside it.
         std::vector<VkSemaphore> renderFinishedSemaphores;
-        // Of the last submission made from each slot; null before the first.
-        std::shared_ptr<Recycler::Fence> inFlightFences[kFramesInFlight];
-        // Atomic (not plain uint32_t): written by beginFrameRing() on the
-        // main/raster thread, read by createBindGroup() on any thread.
-        std::atomic<uint32_t> currentFrameGen{0};
-        // Keeps each generation's CommandBuffer -- and therefore the GPU
-        // resources it references (command buffer, staging buffers,
-        // transient framebuffers; see CommandBuffer's destructor) -- alive
-        // until inFlightFences[gen] confirms the GPU has finished with it.
-        // Releasing a CommandBuffer while the GPU may still be executing
-        // from it is undefined behavior; this is what makes it safe for
-        // submit() to no longer call vkQueueWaitIdle every frame.
-        std::shared_ptr<CommandBuffer> genCommandBuffer[kFramesInFlight];
-
-        // One pool per frames-in-flight ring slot, NOT a single shared
-        // pool -- Device::createBindGroup() allocates a fresh descriptor
-        // set on essentially every draw call (only cached text draws
-        // reuse one), and BindGroup's destructor deliberately does not
-        // free individual sets (they're only reclaimed by resetting the
-        // whole pool). A single fixed-size pool that's never reset fills
-        // up permanently within the first frame or two of any real
-        // content, and every draw call after that silently no-ops (its
-        // createBindGroup() call fails, checked and skipped -- no crash,
-        // no validation error) -- exactly the "black screen, zero CPU,
-        // zero errors" symptom this was found chasing. Indexed by
-        // currentFrameGen in createBindGroup(); beginFrameRing() resets
-        // descriptorPools[gen] once it confirms that generation's GPU
-        // work is done, mirroring genCommandBuffer[gen]'s lifetime and
-        // the DirectX12 backend's per-generation SRV heap slot recycling
-        // (see its DeviceData::freeSrvSlots()/recycleSrvSlots()).
-        VkDescriptorPool descriptorPools[kFramesInFlight] = {};
         // Never-reset pool for bind groups that must survive across frame-ring
         // resets. VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allows
         // individual sets to be freed when cache entries are evicted.
         // See Device::createBindGroup(persistent=true) and BindGroup::~BindGroup().
         VkDescriptorPool persistentDescriptorPool = VK_NULL_HANDLE;
+        std::mutex       persistentDescriptorMutex;  // allocating and freeing, on any thread
 
 #ifdef __ANDROID__
         ANativeWindow            *window               = nullptr;
@@ -411,6 +366,7 @@ namespace systems::leal::campello_gpu {
         // never need invalidating — only torn down at device destruction
         // (see Device::~Device()).
         std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKeyHash> offscreenRenderPassCache;
+        std::mutex cacheMutex;  // this one, and the framebuffers below
 
         // Framebuffers for the traditional render pass path, reused across
         // passes. A framebuffer names its image views, and callers make a new
@@ -433,7 +389,7 @@ namespace systems::leal::campello_gpu {
         };
         std::unordered_map<ImagelessFramebufferKey, CachedFramebuffer, ImagelessFramebufferKeyHash>
                  imagelessFramebufferCache;
-        uint64_t ringCount = 0; ///< beginFrameRing() calls so far.
+        std::atomic<uint64_t> ringCount{0}; ///< beginFrameRing() calls so far, on all threads.
         /// ResourceCounters::framebufferCount: cached plus transient.
         std::atomic<uint32_t> framebufferCount{0};
         static constexpr uint64_t kFramebufferMaxAge = 240;
@@ -492,10 +448,33 @@ namespace systems::leal::campello_gpu {
         bool  timestampsSupported = false;
         float timestampPeriod = 1.0f;  // nanoseconds per tick
         std::shared_ptr<Recycler> recycler;
+        PipelineCache pipelineCache;
 
-        // Serializes access to graphicsQueue across threads (a VkQueue isn't
-        // thread-safe), and what `transfers` keeps.
+        // Serializes access to graphicsQueue across threads: a VkQueue isn't
+        // thread-safe.
         std::mutex gpu_mutex;
+
+        // Where frames are presented: a second queue of the same family, or
+        // graphicsQueue where there is only one. vkQueuePresentKHR() takes
+        // milliseconds on some devices (2-3 on Adreno 642L), and with one
+        // queue every upload and submit of the other threads waits for it.
+        VkQueue    presentQueue = VK_NULL_HANDLE;
+        std::mutex presentMutex;
+
+        /// The lock for presentQueue. Not while holding gpu_mutex.
+        std::unique_lock<std::mutex> lockPresentQueue() {
+            return std::unique_lock<std::mutex>(presentQueue == graphicsQueue ? gpu_mutex : presentMutex);
+        }
+        /// Both queues, for vkDeviceWaitIdle() or to drain them.
+        struct QueuesLock { std::unique_lock<std::mutex> graphics, present; };
+        QueuesLock lockQueues() {
+            return {std::unique_lock<std::mutex>(gpu_mutex), std::unique_lock<std::mutex>(presentMutex)};
+        }
+        /// Under lockQueues().
+        void waitQueuesIdle() {
+            vkQueueWaitIdle(graphicsQueue);
+            if (presentQueue != graphicsQueue) vkQueueWaitIdle(presentQueue);
+        }
 
         // Upload and download copies, staging memory and the destruction of
         // dropped objects: everything that depends on what the GPU has done.
@@ -518,27 +497,20 @@ namespace systems::leal::campello_gpu {
         struct AhbConverter *ahbConverter = nullptr;
 #endif
 
-        // ── Frame lock: one command buffer *recording* at a time ──────────
+        // ── Frame lock: only for a device with a window of its own ──────
         //
-        // The frames-in-flight ring below (currentFrameGen, descriptorPools,
-        // genCommandBuffer, the per-slot fences and
-        // semaphores) assume one recording thread: e.g.
-        // beginFrameRing() resets descriptorPools[nextGen] after waiting
-        // that slot's fence, which is still signaled from its previous use
-        // while another thread may be recording into it. With several
-        // raster threads (one per window, campello_widgets Phase 17), two
-        // encoders recording at once would corrupt that state.
+        // createDevice() with a native window makes a swapchain that belongs
+        // to the device: its images, semaphores and rebuilding assume one
+        // recording at a time. So with one, createCommandEncoder() takes this
+        // lock, released when that encoder's command buffer is submitted (or
+        // given up). Without one, which is how campello_widgets and anything
+        // that uses Surface works, threads record at the same time, each in
+        // its Lane.
         //
-        // So recording is serialized per device: createCommandEncoder()
-        // takes this lock, and it is released when that encoder's command
-        // buffer is submitted (or the encoder / command buffer is destroyed
-        // without being submitted). Windows then *encode* one after another,
-        // like Flutter's single raster thread; the stalls that matter stay
-        // per window (Surface acquire happens before the encoder is created,
-        // GPU execution is asynchronous). Recursive for the owning thread (a
-        // thread may create a second encoder before submitting the first),
-        // and releasable from any thread (a command buffer can be destroyed
-        // on another thread). Never acquire it while holding gpu_mutex.
+        // Recursive for the owning thread (a thread may create a second
+        // encoder before submitting the first), and releasable from any
+        // thread. Never acquire it while holding gpu_mutex.
+        bool                    ownsWindow = false;
         std::mutex              frameLockMutex;
         std::condition_variable frameLockCv;
         std::thread::id         frameLockOwner;      // default id = unowned
@@ -571,65 +543,32 @@ namespace systems::leal::campello_gpu {
             frameLockCv.notify_all();
         }
 
-        // Advances the frames-in-flight ring and waits only for the ONE
-        // slot about to be reused -- the generation that was `kFramesInFlight`
-        // submits ago -- instead of Device::submit()'s old vkQueueWaitIdle,
-        // which waited for literally everything on the queue every frame.
-        // Must run before any GPU work for the new frame is recorded (called
-        // from Device::createCommandEncoder()).
-        //
-        // Giving the CPU kFramesInFlight-1 frame(s) of slack this way is
-        // what keeps a transient GPU-side slowdown (driver/compositor
-        // contention, thermal throttling, ...) from stalling the thread
-        // that's also servicing input/vsync -- see VulkanDrawBackend's
-        // callers for why that coupling matters.
+        /// The calling thread's lane, made (or taken over from a thread that
+        /// stopped recording a while ago) at its first encoder.
+        std::shared_ptr<Lane> laneOfThisThread();
+        /// For a bind group: the same, but never made here. A thread that
+        /// records nothing itself gets the lane of the last encoder.
+        std::shared_ptr<Lane> laneForBindGroup();
+
+        // Moves the lane to its next slot, waiting (if `mayWait`) only until
+        // the GPU is done with what that slot submitted kFramesInFlight
+        // encoders ago. Must run before any GPU work for the new frame is
+        // recorded.
         //
         // Bounded rather than UINT64_MAX: an indefinite wait here (or in
-        // the acquire/images-in-flight waits around it — see
+        // the acquire/images-in-flight waits, see
         // CommandEncoder::beginRenderPass() in command_encoder.cpp) turns
         // any GPU/driver/compositor-side stall into a permanent, zero-CPU
         // hang with no way back, which is worse than dropping a frame.
-        // kWaitTimeoutNs bounds all three so a stuck frame degrades to
-        // "skip this frame, try again next vsync" instead. Returns
-        // kInvalidGen on timeout, or at once if it would wait and `mayWait`
-        // is false.
+        // Returns kInvalidSlot on timeout, or at once if it would wait and
+        // `mayWait` is false.
         static constexpr uint64_t kWaitTimeoutNs = 3'000'000'000ULL; // 3s
-        static constexpr uint32_t kInvalidGen = UINT32_MAX;
-        uint32_t beginFrameRing(bool mayWait) {
-            uint32_t nextGen = (currentFrameGen + 1) % kFramesInFlight;
-            if (const auto &last = inFlightFences[nextGen]; last && last->status() != VK_SUCCESS) {
-                if (!mayWait) return kInvalidGen;
-                detail::WaitScope wait("Device::createCommandEncoder");
-                if (last->wait(kWaitTimeoutNs) != VK_SUCCESS) return kInvalidGen;
-            }
-            // The GPU is now confirmed done with whatever this slot last
-            // submitted -- safe to release (frees the command buffer and
-            // any staging buffers/transient framebuffers it was keeping
-            // alive; see CommandBuffer's destructor).
-            genCommandBuffer[nextGen].reset();
-            // Reclaim every descriptor set this slot's last frame
-            // allocated — see descriptorPools' doc comment.
-            if (descriptorPools[nextGen] != VK_NULL_HANDLE) {
-                vkResetDescriptorPool(device, descriptorPools[nextGen], 0);
-            }
-            // Every submission older than this ring's is done (the wait
-            // above), so a framebuffer unused for kFramebufferMaxAge rings
-            // is no longer referenced by the GPU.
-            ++ringCount;
-            if (ringCount % 64 == 0) {
-                for (auto it = imagelessFramebufferCache.begin(); it != imagelessFramebufferCache.end();) {
-                    if (ringCount - it->second.lastUsedRing > kFramebufferMaxAge) {
-                        vkDestroyFramebuffer(device, it->second.framebuffer, nullptr);
-                        --framebufferCount;
-                        it = imagelessFramebufferCache.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            currentFrameGen = nextGen;
-            return nextGen;
-        }
+        static constexpr uint32_t kInvalidSlot = UINT32_MAX;
+        uint32_t beginFrameRing(Lane &lane, bool mayWait);
+
+        /// Ends what newCommandEncoder() began, once: the recording, the
+        /// lane's count and the frame lock. Not under gpu_mutex.
+        void endRecording(uint64_t &recording, const std::shared_ptr<Lane> &lane, bool &holdsFrameLock);
     };
 
     /**
