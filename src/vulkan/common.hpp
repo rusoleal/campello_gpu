@@ -16,13 +16,17 @@
 #include <android/log.h>
 #define LOG_DEBUG(fmt, ...) __android_log_print(ANDROID_LOG_DEBUG, "campello_gpu", fmt, ##__VA_ARGS__)
 #define LOG_ERROR(fmt, ...) __android_log_print(ANDROID_LOG_ERROR, "campello_gpu", fmt, ##__VA_ARGS__)
+#elif defined(__OHOS__)
+#include "ohos_log.hpp"
+#define LOG_DEBUG(fmt, ...) ::systems::leal::campello_gpu::ohosLog(false, "campello_gpu", fmt, ##__VA_ARGS__)
+#define LOG_ERROR(fmt, ...) ::systems::leal::campello_gpu::ohosLog(true, "campello_gpu", fmt, ##__VA_ARGS__)
 #else
 #define LOG_DEBUG(fmt, ...) (void)0
 #define LOG_ERROR(fmt, ...) std::fprintf(stderr, "[campello_gpu] " fmt "\n", ##__VA_ARGS__)
 #endif
 #include <campello_gpu/metrics.hpp>
 #include <campello_gpu/command_buffer.hpp>
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <campello_gpu/platform/linux_dmabuf.hpp>
 #endif
 
@@ -424,7 +428,7 @@ namespace systems::leal::campello_gpu {
         // reflects what was enabled, not just what the hardware could support.
         bool fp16Enabled = false;
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
         // Whether VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf +
         // VK_EXT_image_drm_format_modifier were all enabled at device creation
         // -- see createDevice()'s dmaBufImportSupported. Gates both

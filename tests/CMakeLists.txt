@@ -88,7 +88,7 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
     )
     # Device::createTextureFromDmaBuf()/getSupportedDmaBufModifiers()/
     # getDrmDeviceNode() don't exist as symbols outside Linux/Vulkan (see
-    # their #if defined(__linux__) && !defined(__ANDROID__) guards in
+    # their #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__) guards in
     # device.hpp) -- only add this file's translation unit on Linux.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND INTEGRATION_TEST_SOURCES platform/test_dmabuf.cpp)

@@ -8,6 +8,11 @@
 #ifdef __ANDROID__
 #include <vulkan/vulkan_android.h>
 #endif
+#ifdef __OHOS__
+#include <native_window/external_window.h>
+#include <vulkan/vulkan_ohos.h>
+#include "ohos_log.hpp"
+#endif
 #include "linux_wsi.hpp"
 #include "campello_gpu_config.h"
 #include <campello_gpu/device.hpp>
@@ -80,6 +85,9 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL validationCallback(
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_DEBUG, "campello_gpu_validation",
                         "[Vulkan %s] %s", tag, data->pMessage);
+#elif defined(__OHOS__)
+    ohosLog((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0,
+            "campello_gpu_validation", "[Vulkan %s] %s", tag, data->pMessage);
 #else
     fprintf(stderr, "[Vulkan %s] %s\n", tag, data->pMessage);
 #endif
@@ -414,6 +422,9 @@ VkInstance systems::leal::campello_gpu::getInstance()
 #ifdef __ANDROID__
     requiredExtensions.push_back("VK_KHR_surface");
     requiredExtensions.push_back("VK_KHR_android_surface");
+#elif defined(__OHOS__)
+    requiredExtensions.push_back("VK_KHR_surface");
+    requiredExtensions.push_back("VK_OHOS_surface");
 #else
     if (hasInstanceExtension("VK_KHR_surface"))
         requiredExtensions.push_back("VK_KHR_surface");
@@ -453,6 +464,8 @@ VkInstance systems::leal::campello_gpu::getInstance()
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_DEBUG, "campello_gpu",
                         "Validation layers: %s", validationLayerFound ? "ENABLED" : "NOT FOUND");
+#elif defined(__OHOS__)
+    ohosLog(false, "campello_gpu", "Validation layers: %s", validationLayerFound ? "ENABLED" : "NOT FOUND");
 #else
     fprintf(stderr, "[campello_gpu] Validation layer %s: %s\n",
             wantedLayer, validationLayerFound ? "ENABLED" : "NOT FOUND — install vulkan-validationlayers");
@@ -462,7 +475,7 @@ VkInstance systems::leal::campello_gpu::getInstance()
     VkInstanceCreateInfo instanceInfo;
     instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instanceInfo.pNext = nullptr;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     instanceInfo.flags = 0;
 #else
     instanceInfo.flags = enumeratePortability ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0;
@@ -666,6 +679,12 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         create_info.window = (ANativeWindow *)pd;
         if (vkCreateAndroidSurfaceKHR(getInstance(), &create_info, nullptr, &surface) != VK_SUCCESS)
             return nullptr;
+#elif defined(__OHOS__)
+        VkSurfaceCreateInfoOHOS create_info{};
+        create_info.sType  = VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS;
+        create_info.window = static_cast<OHNativeWindow *>(pd);
+        if (vkCreateSurfaceOHOS(getInstance(), &create_info, nullptr, &surface) != VK_SUCCESS)
+            return nullptr;
 #else
         auto surfInfo = (LinuxSurfaceInfo *)pd;
 #if CAMPELLO_GPU_X11
@@ -753,7 +772,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     bool hasAS  = false, hasRTP = false, hasDHO = false, hasDynRender = false;
     bool hasCoopMat = false, hasFloat16Int8 = false;
     bool hasImagelessFramebuffer = false, hasImageFormatList = false;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     bool hasExternalMemoryFd = false, hasExternalMemoryDmaBuf = false, hasDrmFormatModifier = false;
     bool hasPhysicalDeviceDrm = false;
 #endif
@@ -769,7 +788,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         if (strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)      == 0) hasFloat16Int8 = true;
         if (strcmp(e.extensionName, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)    == 0) hasImagelessFramebuffer = true;
         if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)        == 0) hasImageFormatList = true;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
         if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)       == 0) hasExternalMemoryFd     = true;
         if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)  == 0) hasExternalMemoryDmaBuf = true;
         if (strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) hasDrmFormatModifier   = true;
@@ -781,7 +800,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
 #endif
     }
     const bool rtSupported = hasAS && hasRTP && hasDHO;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     // All three required together -- dma-buf import (Device::createTextureFromDmaBuf())
     // is only usable when the whole chain is present.
     const bool dmaBufImportSupported = hasExternalMemoryFd && hasExternalMemoryDmaBuf && hasDrmFormatModifier;
@@ -959,7 +978,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         deviceExtensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
         deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     }
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     if (dmaBufImportSupported) {
         deviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
         deviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
@@ -1138,7 +1157,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         // saying "choose any size within [minImageExtent, maxImageExtent]". Use the
         // caller-supplied dimensions in that case, clamped to the allowed range.
         if (surfaceCapabilities.currentExtent.width == UINT32_MAX) {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__OHOS__)
             auto surfInfo2 = (LinuxSurfaceInfo *)pd;
             uint32_t w = surfInfo2->width  ? surfInfo2->width  : surfaceCapabilities.minImageExtent.width;
             uint32_t h = surfInfo2->height ? surfInfo2->height : surfaceCapabilities.minImageExtent.height;
@@ -1359,7 +1378,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->cooperativeMatrixEnabled = coopMatSupported;
     deviceData->cooperativeMatrixProperties = std::move(coopMatProperties);
     deviceData->fp16Enabled               = fp16Supported;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     deviceData->drmDeviceNode              = drmDeviceNode;
     deviceData->dmaBufImportEnabled        = dmaBufImportSupported;
 #endif
@@ -1621,7 +1640,7 @@ std::shared_ptr<Texture> Device::createTexture(
     return std::shared_ptr<Texture>(new Texture(toReturn));
 }
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 // vkGetMemoryFdPropertiesKHR (VK_KHR_external_memory_fd) is not guaranteed to
 // be a statically-exported symbol -- loaded lazily the first time it's
 // needed, same pattern as loadRayTracingFunctions() above.
@@ -1889,7 +1908,7 @@ DrmDeviceNode Device::getDrmDeviceNode()
     auto deviceData = (DeviceData *)this->native;
     return deviceData->drmDeviceNode;
 }
-#endif // defined(__linux__) && !defined(__ANDROID__)
+#endif // defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 
 uint32_t findMemoryType(uint32_t typeFilter, VkPhysicalDeviceMemoryProperties &memProperties, VkMemoryPropertyFlags properties)
 {

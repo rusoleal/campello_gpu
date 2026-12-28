@@ -22,7 +22,7 @@
 // to run it against, per the same reasoning as the console's other
 // hardware-dependent work.
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 
 #include <gtest/gtest.h>
 #include <campello_gpu/device.hpp>
@@ -177,4 +177,4 @@ TEST(DmaBuf, GetDrmDeviceNodeFieldsConsistentWhenValid) {
     }
 }
 
-#endif // defined(__linux__) && !defined(__ANDROID__)
+#endif // defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)

@@ -45,6 +45,8 @@ namespace systems::leal::campello_gpu
      *     (for an `MTKView`, pass `view.layer`; then stop using
      *     `view.currentDrawable`).
      *   - Vulkan Android: `ANativeWindow*`.  Vulkan Linux: `LinuxSurfaceInfo*`.
+     *   - Vulkan HarmonyOS: `OHNativeWindow*`. Pass the `XComponent`'s size to
+     *     `createSurface()`, and to `resize()` from `OnSurfaceChanged`.
      *   - DirectX 12: `HWND`.
      *   - WebGPU: a `<canvas>` CSS selector string such as `"#canvas"`.
      *

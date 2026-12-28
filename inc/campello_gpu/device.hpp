@@ -40,7 +40,7 @@
 #include <campello_gpu/cooperative_matrix_properties.hpp>
 #include <campello_gpu/ray_tracing_capabilities.hpp>
 #include <campello_gpu/external_image.hpp>
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <campello_gpu/platform/linux_dmabuf.hpp>
 #endif
 #if defined(__ANDROID__)
@@ -74,6 +74,7 @@ namespace systems::leal::campello_gpu
      * platform-specific window/surface handle used by some backends during device
      * creation:
      *   - Android: `ANativeWindow*`
+     *   - HarmonyOS: `OHNativeWindow*` (from an `XComponent`'s surface callbacks)
      *   - Linux (X11 / Wayland): `LinuxSurfaceInfo*` (`campello_gpu/platform/linux_surface.hpp`)
      * Pass `nullptr` when no surface is needed at device creation time.
      */
@@ -411,7 +412,7 @@ namespace systems::leal::campello_gpu
             uint32_t mipLevels, uint32_t samples,
             TextureUsage usageMode);
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
         /**
          * @brief Creates a read-only `Texture` that wraps an externally-imported
          * dma-buf, without copying — for compositing a Wayland client's buffer

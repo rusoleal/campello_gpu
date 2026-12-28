@@ -10,6 +10,9 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #endif
+#ifdef __OHOS__
+#include <native_window/external_window.h>
+#endif
 
 namespace systems::leal::campello_gpu {
 
@@ -112,6 +115,9 @@ namespace systems::leal::campello_gpu {
 
 #ifdef __ANDROID__
         ANativeWindow* window = nullptr;  ///< ANativeWindow_acquire()'d.
+#endif
+#ifdef __OHOS__
+        OHNativeWindow* window = nullptr;  ///< OH_NativeWindow_NativeObjectReference()'d.
 #endif
 
         std::mutex mutex;

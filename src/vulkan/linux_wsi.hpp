@@ -8,7 +8,7 @@
 
 #include <vulkan/vulkan.h>
 
-#if !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !defined(__OHOS__)
 #include <campello_gpu/platform/linux_surface.hpp>
 
 #if __has_include(<X11/Xlib.h>)
@@ -29,4 +29,4 @@ struct wl_display;
 struct wl_surface;
 #endif
 
-#endif  // !__ANDROID__
+#endif  // !__ANDROID__ && !__OHOS__

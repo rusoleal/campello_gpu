@@ -143,6 +143,8 @@ endif()
 
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Android")
     include(android.cmake)
+elseif(${CMAKE_SYSTEM_NAME} STREQUAL "OHOS")
+    include(ohos.cmake)
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
     include(macos.cmake)
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "iOS")

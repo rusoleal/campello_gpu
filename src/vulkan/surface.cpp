@@ -15,6 +15,10 @@
 #ifdef __ANDROID__
 #include <vulkan/vulkan_android.h>
 #endif
+#ifdef __OHOS__
+#include <native_window/external_window.h>
+#include <vulkan/vulkan_ohos.h>
+#endif
 
 using namespace systems::leal::campello_gpu;
 
@@ -37,6 +41,12 @@ VkSurfaceKHR createPlatformSurface(void *nativeWindow) {
     info.sType  = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
     info.window = static_cast<ANativeWindow *>(nativeWindow);
     if (vkCreateAndroidSurfaceKHR(getInstance(), &info, nullptr, &surface) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+#elif defined(__OHOS__)
+    VkSurfaceCreateInfoOHOS info{};
+    info.sType  = VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS;
+    info.window = static_cast<OHNativeWindow *>(nativeWindow);
+    if (vkCreateSurfaceOHOS(getInstance(), &info, nullptr, &surface) != VK_SUCCESS)
         return VK_NULL_HANDLE;
 #else
     auto *surfInfo = static_cast<LinuxSurfaceInfo *>(nativeWindow);
@@ -152,6 +162,13 @@ bool buildSwapchainImpl(SurfaceData *s) {
         const int32_t h = ANativeWindow_getHeight(s->window);
         if (w > 0 && h > 0) extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
     }
+#endif
+#ifdef __OHOS__
+    // HarmonyOS: an XComponent reports its size to the app
+    // (OnSurfaceCreated / OnSurfaceChanged), which passes it to
+    // createSurface() / resize(). Prefer it: the window only knows the size
+    // of its buffers, which may still be the old one after a resize.
+    if (s->requestedExtent.width > 0 && s->requestedExtent.height > 0) extent = s->requestedExtent;
 #endif
     if (extent.width == UINT32_MAX) {
         extent = s->requestedExtent;
@@ -396,6 +413,9 @@ SurfaceData::~SurfaceData() {
 #ifdef __ANDROID__
     if (window) ANativeWindow_release(window);
 #endif
+#ifdef __OHOS__
+    if (window) OH_NativeWindow_NativeObjectUnreference(window);
+#endif
 }
 
 // ── Device::submit() helpers ────────────────────────────────────────────────
@@ -534,6 +554,10 @@ std::shared_ptr<Surface> Device::createSurface(void *nativeWindow, uint32_t widt
         width  = (uint32_t)std::max(0, ANativeWindow_getWidth(data->window));
         height = (uint32_t)std::max(0, ANativeWindow_getHeight(data->window));
     }
+#elif defined(__OHOS__)
+    // With no size given, the swapchain takes the surface's currentExtent.
+    data->window = static_cast<OHNativeWindow *>(nativeWindow);
+    OH_NativeWindow_NativeObjectReference(data->window);
 #else
     if (width == 0 || height == 0) {
         auto *info = static_cast<LinuxSurfaceInfo *>(nativeWindow);
