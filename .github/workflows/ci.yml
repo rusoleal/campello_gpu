@@ -1,8 +1,10 @@
 name: CI
 
-# Run on every push and every pull-request, across all branches.
+# Run on every pull request, and on pushes to main. Not on pushes to other
+# branches: each push to a pull request would run everything twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
