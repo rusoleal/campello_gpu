@@ -2,6 +2,11 @@
 
 All notable changes to campello_gpu are documented here.
 
+## [Unreleased]
+
+### Added
+- **Advanced blend operations** (`Feature::advancedBlendOperations`): `BlendOperation` gains `multiply`, `screen`, `overlay`, `darken`, `lighten`, `colorDodge`, `colorBurn`, `hardLight`, `softLight`, `difference` and `exclusion`, the W3C compositing formulas done by the GPU's blending hardware (Vulkan `VK_EXT_blend_operation_advanced`: premultiplied colours, uncorrelated overlap). For a layer blended with what's under it, no copy of the target and no pass break. Both operations of a blend state must be the same one, with one colour target. Where the driver's advanced blending isn't coherent, the render pass encoder puts a barrier before each draw with such a pipeline (inside the pass), so a device rendering dynamically needs coherent blending to report the feature. `isAdvancedBlendOperation()` and `usesAdvancedBlendOperation()` tell them apart. Not on Metal, Direct3D 12 or WebGPU, which refuse such a pipeline. The extension's hue / saturation / color / luminosity operations are left out: they came out wrong on an Adreno 642L driver. `CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND=1` turns the feature off. Tests: `AdvancedBlend.*`, `AdvancedBlendDraw.*` (checked on a Galaxy Tab S7 FE, Adreno 642L).
+
 ## [1.0.0] - 2026-12-29
 
 Every function is either blocking or non-blocking, the same on every backend, and says so in its comment. The README has the table ("Blocking and non-blocking calls"). Some calls had to change for that, hence the major version.

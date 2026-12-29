@@ -1404,6 +1404,8 @@ std::shared_ptr<ShaderModule> Device::createShaderModule(const char *wgslSource)
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(
     const RenderPipelineDescriptor& descriptor) {
+    // No advanced blend operations here (Feature::advancedBlendOperations).
+    if (usesAdvancedBlendOperation(descriptor.fragment)) return nullptr;
     detail::WaitScope wait("Device::createRenderPipeline");  // for the shader compiler
 
     auto* d   = static_cast<DeviceData*>(native);

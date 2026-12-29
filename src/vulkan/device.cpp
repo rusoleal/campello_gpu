@@ -152,7 +152,8 @@ VkRenderPass buildRenderPass(VkDevice device,
                                      uint32_t sampleCount,
                                      VkFormat resolveFormat,
                                      const std::vector<VkFormat>& extraColorFormats,
-                                     const DepthAttachmentOps& depthOps)
+                                     const DepthAttachmentOps& depthOps,
+                                     bool advancedBlendBarrier)
 {
     std::vector<VkAttachmentDescription> attachments;
     const bool hasResolve = (resolveFormat != VK_FORMAT_UNDEFINED);
@@ -292,8 +293,21 @@ VkRenderPass buildRenderPass(VkDevice device,
     rpInfo.pAttachments    = attachments.data();
     rpInfo.subpassCount    = 1;
     rpInfo.pSubpasses      = &subpass;
-    rpInfo.dependencyCount = 1;
-    rpInfo.pDependencies   = &dep;
+    // Non-coherent advanced blending: the barrier RenderPassEncoder puts
+    // before each draw with such a pipeline needs this self-dependency (a
+    // barrier inside a pass must be one of its subpass's). By region: each
+    // pixel waits only for earlier writes to itself.
+    VkSubpassDependency deps[2] = {dep, {}};
+    deps[1].srcSubpass      = 0;
+    deps[1].dstSubpass      = 0;
+    deps[1].srcStageMask    = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask    = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].srcAccessMask   = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask   = VK_ACCESS_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT;
+    deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    const bool selfDependency = advancedBlendBarrier && hasColor;
+    rpInfo.dependencyCount = selfDependency ? 2 : 1;
+    rpInfo.pDependencies   = deps;
 
     VkRenderPass rp = VK_NULL_HANDLE;
     vkCreateRenderPass(device, &rpInfo, nullptr, &rp);
@@ -754,6 +768,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     bool hasAS  = false, hasRTP = false, hasDHO = false, hasDynRender = false;
     bool hasCoopMat = false, hasFloat16Int8 = false;
     bool hasImagelessFramebuffer = false, hasImageFormatList = false;
+    bool hasAdvancedBlend = false;
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     bool hasExternalMemoryFd = false, hasExternalMemoryDmaBuf = false, hasDrmFormatModifier = false;
     bool hasPhysicalDeviceDrm = false;
@@ -771,6 +786,7 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         if (strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)      == 0) hasFloat16Int8 = true;
         if (strcmp(e.extensionName, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)    == 0) hasImagelessFramebuffer = true;
         if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)        == 0) hasImageFormatList = true;
+        if (strcmp(e.extensionName, VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME) == 0) hasAdvancedBlend = true;
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
         if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)       == 0) hasExternalMemoryFd     = true;
         if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)  == 0) hasExternalMemoryDmaBuf = true;
@@ -913,6 +929,38 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
               isVulkan13, hasDynRender, (int)isHasvk);
     LOG_DEBUG("Vulkan imageless framebuffers: %s", imagelessFramebufferSupported ? "yes" : "no");
 
+    // Advanced blend operations (Feature::advancedBlendOperations): the
+    // extension, premultiplied colours and uncorrelated overlap (the W3C
+    // formulas), and the basic operations at least (multiply … exclusion are
+    // among them). Where overlapping draws don't see each other by
+    // themselves (not "coherent"), the encoder puts a barrier before each
+    // draw with such a pipeline; inside a pass that is only allowed in a
+    // traditional render pass (with a self-dependency, see buildRenderPass()),
+    // so a device rendering dynamically needs coherent operations.
+    // CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND=1 leaves them off.
+    bool advancedBlendSupported = false, advancedBlendCoherent = false;
+    const char *noAdvancedBlend = getenv("CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND");
+    if (hasAdvancedBlend && deviceProps.apiVersion >= VK_API_VERSION_1_1 && !(noAdvancedBlend && *noAdvancedBlend == '1')) {
+        VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT advFeatures{};
+        advFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 advFeatures2{};
+        advFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        advFeatures2.pNext = &advFeatures;
+        vkGetPhysicalDeviceFeatures2(gpu, &advFeatures2);
+        VkPhysicalDeviceBlendOperationAdvancedPropertiesEXT advProps{};
+        advProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 advProps2{};
+        advProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        advProps2.pNext = &advProps;
+        vkGetPhysicalDeviceProperties2(gpu, &advProps2);
+        advancedBlendCoherent  = advFeatures.advancedBlendCoherentOperations == VK_TRUE;
+        advancedBlendSupported = advProps.advancedBlendMaxColorAttachments >= 1 &&
+                                 (advancedBlendCoherent || !hasDynRenderSupport);
+    }
+    const bool advancedBlendBarrier = advancedBlendSupported && !advancedBlendCoherent;
+    LOG_DEBUG("Vulkan advanced blend operations: %s", !advancedBlendSupported ? "no"
+              : advancedBlendCoherent ? "yes (coherent)" : "yes (a barrier before each draw)");
+
     std::vector<const char *> deviceExtensions;
     // Not only when a startup surface exists: a headless device
     // (createDefaultDevice(nullptr)) can still present through Surfaces
@@ -986,6 +1034,8 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // cooperative matrix and fp16 since both depend on the same feature struct.
     if ((coopMatSupported || fp16Supported) && !isVulkan12Plus)
         deviceExtensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    if (advancedBlendSupported)
+        deviceExtensions.push_back(VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME);
 
     // A second queue to present on, where there is one: DeviceData::presentQueue.
     const uint32_t queueCount = std::min(queueFamilies[queueFamilyIndex].queueCount, 2u);
@@ -1035,6 +1085,14 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // any) points to it, RT features (if any) point to whatever resulted, and
     // dynamic rendering (if any) points to whatever RT/coopMat/fp16 chain resulted.
     void *chainTail = fp16Supported ? (void *)&float16Int8Features : nullptr;
+    // Coherent advanced blending is a feature to enable.
+    VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT advancedBlendFeatures{};
+    advancedBlendFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT;
+    advancedBlendFeatures.advancedBlendCoherentOperations = VK_TRUE;
+    if (advancedBlendSupported && advancedBlendCoherent) {
+        advancedBlendFeatures.pNext = chainTail;
+        chainTail = &advancedBlendFeatures;
+    }
 #ifdef __ANDROID__
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures{};
     ycbcrFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
@@ -1240,11 +1298,15 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
             swapchainRenderPassClear = buildRenderPass(toReturn, chosenFormat.format,
                                                        VK_FORMAT_UNDEFINED,
                                                        VK_ATTACHMENT_LOAD_OP_CLEAR,
-                                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                                       1, VK_FORMAT_UNDEFINED, {}, {},
+                                                       advancedBlendBarrier);
             swapchainRenderPassLoad  = buildRenderPass(toReturn, chosenFormat.format,
                                                        VK_FORMAT_UNDEFINED,
                                                        VK_ATTACHMENT_LOAD_OP_LOAD,
-                                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                                       1, VK_FORMAT_UNDEFINED, {}, {},
+                                                       advancedBlendBarrier);
             for (auto& view : swapchainImageViews) {
                 VkFramebufferCreateInfo fbInfo{};
                 fbInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -1285,6 +1347,8 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->cooperativeMatrixEnabled = coopMatSupported;
     deviceData->cooperativeMatrixProperties = std::move(coopMatProperties);
     deviceData->fp16Enabled               = fp16Supported;
+    deviceData->advancedBlendEnabled      = advancedBlendSupported;
+    deviceData->advancedBlendBarrier      = advancedBlendBarrier;
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
     deviceData->drmDeviceNode              = drmDeviceNode;
     deviceData->dmaBufImportEnabled        = dmaBufImportSupported;
@@ -2046,6 +2110,11 @@ std::set<Feature> Device::getFeatures()
         toReturn.insert(Feature::fp16);
     }
 
+    if (deviceData->advancedBlendEnabled)
+    {
+        toReturn.insert(Feature::advancedBlendOperations);
+    }
+
     // Subgroup operations need no device-creation enable step (core since Vulkan
     // 1.1) — query the live supportedOperations bitmask rather than caching it,
     // matching the bcTextureCompression/etc2/astc/geometryShader style above.
@@ -2394,6 +2463,28 @@ std::shared_ptr<ShaderModule> Device::createShaderModule(const char *wgslSource)
     return nullptr; // WGSL not supported on Vulkan backend
 }
 
+static VkBlendOp toVkBlendOp(BlendOperation op) {
+    switch (op) {
+        case BlendOperation::add:             return VK_BLEND_OP_ADD;
+        case BlendOperation::subtract:        return VK_BLEND_OP_SUBTRACT;
+        case BlendOperation::reverseSubtract: return VK_BLEND_OP_REVERSE_SUBTRACT;
+        case BlendOperation::min:             return VK_BLEND_OP_MIN;
+        case BlendOperation::max:             return VK_BLEND_OP_MAX;
+        case BlendOperation::multiply:        return VK_BLEND_OP_MULTIPLY_EXT;
+        case BlendOperation::screen:          return VK_BLEND_OP_SCREEN_EXT;
+        case BlendOperation::overlay:         return VK_BLEND_OP_OVERLAY_EXT;
+        case BlendOperation::darken:          return VK_BLEND_OP_DARKEN_EXT;
+        case BlendOperation::lighten:         return VK_BLEND_OP_LIGHTEN_EXT;
+        case BlendOperation::colorDodge:      return VK_BLEND_OP_COLORDODGE_EXT;
+        case BlendOperation::colorBurn:       return VK_BLEND_OP_COLORBURN_EXT;
+        case BlendOperation::hardLight:       return VK_BLEND_OP_HARDLIGHT_EXT;
+        case BlendOperation::softLight:       return VK_BLEND_OP_SOFTLIGHT_EXT;
+        case BlendOperation::difference:      return VK_BLEND_OP_DIFFERENCE_EXT;
+        case BlendOperation::exclusion:       return VK_BLEND_OP_EXCLUSION_EXT;
+    }
+    return VK_BLEND_OP_ADD;
+}
+
 static VkBlendFactor toVkBlendFactor(BlendFactor f) {
     switch (f) {
         case BlendFactor::zero:             return VK_BLEND_FACTOR_ZERO;
@@ -2736,10 +2827,10 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
                 att.blendEnable         = VK_TRUE;
                 att.srcColorBlendFactor = toVkBlendFactor(cs.blend->color.srcFactor);
                 att.dstColorBlendFactor = toVkBlendFactor(cs.blend->color.dstFactor);
-                att.colorBlendOp        = static_cast<VkBlendOp>(cs.blend->color.operation);
+                att.colorBlendOp        = toVkBlendOp(cs.blend->color.operation);
                 att.srcAlphaBlendFactor = toVkBlendFactor(cs.blend->alpha.srcFactor);
                 att.dstAlphaBlendFactor = toVkBlendFactor(cs.blend->alpha.dstFactor);
-                att.alphaBlendOp        = static_cast<VkBlendOp>(cs.blend->alpha.operation);
+                att.alphaBlendOp        = toVkBlendOp(cs.blend->alpha.operation);
             } else {
                 att.blendEnable = VK_FALSE;
             }
@@ -2757,6 +2848,21 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
     VkPipelineColorBlendStateCreateInfo colorBlending = {};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     colorBlending.pNext = nullptr;
+    // Advanced operations: premultiplied colours, uncorrelated overlap (the
+    // W3C formulas). Both operations the same, one target (see BlendOperation).
+    const bool advancedBlend = usesAdvancedBlendOperation(descriptor.fragment);
+    VkPipelineColorBlendAdvancedStateCreateInfoEXT advancedBlendState{};
+    advancedBlendState.sType            = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT;
+    advancedBlendState.srcPremultiplied = VK_TRUE;
+    advancedBlendState.dstPremultiplied = VK_TRUE;
+    advancedBlendState.blendOverlap     = VK_BLEND_OVERLAP_UNCORRELATED_EXT;
+    if (advancedBlend) {
+        const auto &t = descriptor.fragment->targets;
+        if (!deviceData->advancedBlendEnabled || t.size() != 1 ||
+            t[0].blend->color.operation != t[0].blend->alpha.operation)
+            return nullptr;
+        colorBlending.pNext = &advancedBlendState;
+    }
     colorBlending.flags = 0;
     colorBlending.logicOpEnable = false;
     colorBlending.logicOp = VK_LOGIC_OP_COPY;
@@ -2849,7 +2955,9 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
                                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                                descriptor.sampleCount,
                                                resolveFormat,
-                                               extraColorFormats);
+                                               extraColorFormats,
+                                               {},
+                                               deviceData->advancedBlendBarrier);
     }
 
     VkGraphicsPipelineCreateInfo pipelineInfo = {};
@@ -2897,6 +3005,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
     toReturn->pipelineLayout      = pipelineLayout;
     toReturn->ownsPipelineLayout  = ownsPipelineLayout;
     toReturn->layoutRef           = descriptor.layout;
+    toReturn->advancedBlend       = advancedBlend;
 
     deviceData->renderPipelineCount++;
     return std::shared_ptr<RenderPipeline>(new RenderPipeline(toReturn));

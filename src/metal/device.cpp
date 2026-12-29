@@ -791,6 +791,8 @@ MTL::Function* newSpecializedFunction(MTL::Library* library, const std::string& 
 }  // namespace
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelineDescriptor &descriptor) {
+    // No advanced blend operations here (Feature::advancedBlendOperations).
+    if (usesAdvancedBlendOperation(descriptor.fragment)) return nullptr;
     detail::WaitScope wait("Device::createRenderPipeline");  // for the shader compiler
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;
