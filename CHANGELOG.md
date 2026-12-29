@@ -38,6 +38,7 @@ Every function is either blocking or non-blocking, the same on every backend, an
 - Vulkan: persistent bind groups may be made and dropped on several threads at once.
 - `Device::copyAHardwareBufferToTexture()` is documented as blocking, as it always was.
 - **Vulkan: textures have no staging buffer of their own**: uploads share blocks of memory that are used again. Less memory, and far fewer allocations (drivers allow about 4,096).
+- Metal: `Texture::createView()` of a whole texture in its own format makes no new Metal object.
 - Metal: private textures are uploaded without waiting. A thread that submits faster than the GPU works waits in `createCommandEncoder()` at 64 unfinished submits.
 - Direct3D 12: uploads don't wait at 128 MB in flight. A fence or a buffer dropped before its submit is done is kept until then. Several threads may wait at the same time.
 - WebGPU: uploads that aren't whole words are patched on the GPU; they read the buffer back first, and waited. Pipelines that are still compiling are waited for in `createCommandEncoder()`, not in `setPipeline()`.

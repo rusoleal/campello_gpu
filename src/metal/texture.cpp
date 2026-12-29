@@ -242,8 +242,22 @@ std::shared_ptr<TextureView> Texture::createView(
     NS::Range mipRange   = NS::Range::Make(baseMipLevel, resolvedMipCount);
     NS::Range sliceRange = NS::Range::Make(baseArrayLayer, resolvedArrayLayerCount);
 
-    auto *view = tex->newTextureView(
-        toMTLPixelFormat(tex->device(), format), mtlType, mipRange, sliceRange);
+    const MTL::PixelFormat mtlFormat = toMTLPixelFormat(tex->device(), format);
+
+    // The whole texture as it is, which is what most views are (every render
+    // target's): the texture itself does, without another object. It also
+    // avoids a fault of the virtual GPU on hosted macOS runners ("Apple
+    // Paravirtual device"), where Metal fails to make some textures after
+    // views were made and dropped while the GPU was busy.
+    if (mtlFormat == tex->pixelFormat() && mtlType == tex->textureType() &&
+        baseMipLevel == 0 && resolvedMipCount == tex->mipmapLevelCount() &&
+        baseArrayLayer == 0 && resolvedArrayLayerCount == tex->arrayLength()) {
+        auto view = TextureView::fromNative(tex);
+        if (view) view->owner = weak_from_this().lock();
+        return view;
+    }
+
+    auto *view = tex->newTextureView(mtlFormat, mtlType, mipRange, sliceRange);
     if (!view) return nullptr;
     auto result = std::shared_ptr<TextureView>(new TextureView(view));
     result->owner = weak_from_this().lock();
