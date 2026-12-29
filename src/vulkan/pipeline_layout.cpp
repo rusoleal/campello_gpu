@@ -1,3 +1,4 @@
+#include "common.hpp"
 #include <campello_gpu/pipeline_layout.hpp>
 #include "pipeline_layout_handle.hpp"
 
@@ -9,8 +10,6 @@ PipelineLayout::PipelineLayout(void *pd) {
 
 PipelineLayout::~PipelineLayout() {
     auto handle = (PipelineLayoutHandle *)native;
-
-    vkDestroyPipelineLayout(handle->device, handle->layout, nullptr);
-
+    if (handle->owner.get()) vkDestroyPipelineLayout(handle->device, handle->layout, nullptr);
     delete handle;
 }

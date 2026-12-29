@@ -129,7 +129,7 @@ namespace systems::leal::campello_gpu
          * @param offset      Byte offset within the buffer to the first index (default: 0).
          * @param size        Byte length of the index region, or -1 for the full buffer (default: -1).
          */
-        void setIndexBuffer(std::shared_ptr<Buffer> buffer, IndexFormat indexFormat,
+        void setIndexBuffer(const std::shared_ptr<Buffer>& buffer, IndexFormat indexFormat,
                             uint64_t offset = 0, int64_t size = -1);
 
         /**
@@ -147,7 +147,7 @@ namespace systems::leal::campello_gpu
          * @param dynamicOffsetsStart    First element in `dynamicOffsets` to use.
          * @param dynamicOffsetsLength   Number of dynamic offsets to apply.
          */
-        void setBindGroup(uint32_t index, std::shared_ptr<BindGroup> bindGroup,
+        void setBindGroup(uint32_t index, const std::shared_ptr<BindGroup>& bindGroup,
                           const std::vector<uint32_t> &dynamicOffsets = {},
                           uint64_t dynamicOffsetsStart = 0,
                           uint64_t dynamicOffsetsLength = 0);
@@ -201,7 +201,7 @@ namespace systems::leal::campello_gpu
          *
          * @param pipeline The compiled render pipeline to use.
          */
-        void setPipeline(std::shared_ptr<RenderPipeline> pipeline);
+        void setPipeline(const std::shared_ptr<RenderPipeline>& pipeline);
 
         /**
          * @brief Sets the scissor rectangle, clipping all rasterization outside it.
@@ -234,7 +234,7 @@ namespace systems::leal::campello_gpu
          * @param offset Byte offset within the buffer to the first vertex (default: 0).
          * @param size   Byte length of the vertex region, or -1 for the full buffer (default: -1).
          */
-        void setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
+        void setVertexBuffer(uint32_t slot, const std::shared_ptr<Buffer>& buffer,
                              uint64_t offset = 0, int64_t size = -1);
 
         /**

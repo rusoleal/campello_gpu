@@ -31,6 +31,7 @@ typedef HANDLE HMONITOR;
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
 #include "../common/frame_lock.hpp"
+#include "../common/device_owner.hpp"
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -101,6 +102,8 @@ struct FrameLatency {
 };
 
 struct DeviceData {
+    // Gone once deferRelease() takes nothing any more: see DeviceOwner.
+    std::shared_ptr<void>   alive = std::make_shared<char>();
     IDXGIAdapter1*          adapter           = nullptr;
     // Where compiled compute pipelines are kept between runs (setPipelineCacheDirectory); empty: not kept.
     std::string             pipelineCacheDir;
@@ -1110,6 +1113,13 @@ struct DeviceData {
 // Resource handle structs  (stored as void* in public API objects)
 // -----------------------------------------------------------------------
 
+/// Releases `object` once the GPU can't use it.
+inline void releaseLater(const detail::DeviceOwner<DeviceData>& owner, IUnknown* object) {
+    if (!object) return;
+    if (DeviceData* d = owner.get()) d->deferRelease(object);
+    else object->Release();
+}
+
 struct BufferHandle {
     ID3D12Resource* resource  = nullptr;
     ID3D12Device*   device    = nullptr;
@@ -1271,6 +1281,7 @@ inline std::array<int, 2> rootParamsFor(const BindGroupRootParams& params, uint3
 }
 
 struct RenderPipelineHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12PipelineState*     pso           = nullptr;
     ID3D12RootSignature*     rootSignature = nullptr;
     BindGroupRootParams      groupParams;   // from the pipeline layout
@@ -1279,6 +1290,7 @@ struct RenderPipelineHandle {
 };
 
 struct ComputePipelineHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12PipelineState*  pso           = nullptr;
     ID3D12RootSignature*  rootSignature = nullptr;
     BindGroupRootParams   groupParams;   // from the pipeline layout
@@ -1326,6 +1338,7 @@ struct BindGroupHandle {
 };
 
 struct PipelineLayoutHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12RootSignature* rootSignature = nullptr;
     uint64_t             rootHash      = 0;   // of its serialized root signature: part of a kept pipeline's name
     BindGroupRootParams  groupParams;   // see BindGroupRootParams
@@ -1342,6 +1355,7 @@ struct SamplerHandle {
 };
 
 struct QuerySetHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12QueryHeap* queryHeap    = nullptr;
     ID3D12Resource*  resultBuffer = nullptr;
     ID3D12Device*    device       = nullptr;
@@ -1350,6 +1364,7 @@ struct QuerySetHandle {
 };
 
 struct AccelerationStructureHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12Resource* resource          = nullptr;
     ID3D12Device*   device            = nullptr;
     UINT64          gpuVA             = 0;
@@ -1367,6 +1382,7 @@ struct AccelerationStructureHandle {
 };
 
 struct RayTracingPipelineHandle {
+    detail::DeviceOwner<DeviceData> owner;
     ID3D12StateObject*           stateObject   = nullptr;
     ID3D12StateObjectProperties* soProps       = nullptr;
     ID3D12Device*                device        = nullptr;

@@ -53,6 +53,7 @@ namespace systems::leal::campello_gpu {
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkFramebuffer  framebuffer = VK_NULL_HANDLE;
+            std::function<void()> other;  // destroys anything else
         };
 
         void init(VkDevice device, VkQueue queue,
@@ -87,7 +88,7 @@ namespace systems::leal::campello_gpu {
         void waitForAll(const char* function);
         /// Mapped, coherent memory to copy from; false when out of memory.
         Staging reserve(VkDeviceSize size);
-        void drop(const Dropped& dropped);
+        void drop(Dropped dropped);
         /// Destroys what the GPU is done with. Never waits.
         void collect();
         /// The device is idle and going away.

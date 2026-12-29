@@ -105,7 +105,7 @@ void RenderPassEncoder::endOcclusionQuery() {
     wgpuRenderPassEncoderEndOcclusionQuery(handle->encoder);
 }
 
-void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer, IndexFormat indexFormat,
+void RenderPassEncoder::setIndexBuffer(const std::shared_ptr<Buffer>& buffer, IndexFormat indexFormat,
                                         uint64_t offset, int64_t size) {
     auto* handle = static_cast<RenderPassEncoderHandle*>(native);
     auto* bufHandle = static_cast<BufferHandle*>(buffer->native);
@@ -114,7 +114,7 @@ void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer, IndexForm
     wgpuRenderPassEncoderSetIndexBuffer(handle->encoder, bufHandle->buffer, format, offset, s);
 }
 
-void RenderPassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup> bindGroup,
+void RenderPassEncoder::setBindGroup(uint32_t index, const std::shared_ptr<BindGroup>& bindGroup,
                                       const std::vector<uint32_t>& dynamicOffsets,
                                       uint64_t dynamicOffsetsStart,
                                       uint64_t dynamicOffsetsLength) {
@@ -140,7 +140,7 @@ void RenderPassEncoder::setPushConstants(ShaderStage, uint32_t offset, uint32_t 
     handle->pushConstantsDirty = true;
 }
 
-void RenderPassEncoder::setPipeline(std::shared_ptr<RenderPipeline> pipeline) {
+void RenderPassEncoder::setPipeline(const std::shared_ptr<RenderPipeline>& pipeline) {
     auto* handle = static_cast<RenderPassEncoderHandle*>(native);
     auto* rpHandle = static_cast<RenderPipelineHandle*>(pipeline->native);
     WGPURenderPipeline native = resolveRenderPipeline(rpHandle);
@@ -164,7 +164,7 @@ void RenderPassEncoder::setStencilReference(uint32_t reference) {
     wgpuRenderPassEncoderSetStencilReference(handle->encoder, reference);
 }
 
-void RenderPassEncoder::setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setVertexBuffer(uint32_t slot, const std::shared_ptr<Buffer>& buffer,
                                          uint64_t offset, int64_t size) {
     auto* handle = static_cast<RenderPassEncoderHandle*>(native);
     auto* bufHandle = static_cast<BufferHandle*>(buffer->native);

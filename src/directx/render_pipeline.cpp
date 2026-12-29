@@ -8,7 +8,7 @@ RenderPipeline::RenderPipeline(void* data) : native(data) {}
 RenderPipeline::~RenderPipeline() {
     if (!native) return;
     auto* h = static_cast<RenderPipelineHandle*>(native);
-    if (h->pso)           h->pso->Release();
-    if (h->rootSignature) h->rootSignature->Release();
+    releaseLater(h->owner, h->pso);
+    releaseLater(h->owner, h->rootSignature);
     delete h;
 }

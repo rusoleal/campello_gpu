@@ -1,3 +1,4 @@
+#include "common.hpp"
 #include <campello_gpu/render_pipeline.hpp>
 #include "render_pipeline_handle.hpp"
 
@@ -8,13 +9,14 @@ RenderPipeline::RenderPipeline(void *pd) {
 }
 
 RenderPipeline::~RenderPipeline() {
-
     auto handle = (RenderPipelineHandle *)native;
-
-    vkDestroyPipeline(handle->device, handle->pipeline, nullptr);
-    if (handle->ownsPipelineLayout && handle->pipelineLayout != VK_NULL_HANDLE)
-        vkDestroyPipelineLayout(handle->device, handle->pipelineLayout, nullptr);
-
+    if (auto *owner = handle->owner.get()) {
+        // With the caller's layout: it may be the last to use it.
+        owner->dropLater([device = handle->device, pipeline = handle->pipeline, layoutRef = handle->layoutRef,
+                          layout = handle->ownsPipelineLayout ? handle->pipelineLayout : VK_NULL_HANDLE] {
+            vkDestroyPipeline(device, pipeline, nullptr);
+            if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, layout, nullptr);
+        });
+    }
     delete handle;
-
 }

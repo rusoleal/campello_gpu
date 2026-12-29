@@ -31,6 +31,7 @@
 #include "pipeline_cache.hpp"
 #include "transfers.hpp"
 #include "../common/frame_lock.hpp"
+#include "../common/device_owner.hpp"
 #include "lane.hpp"
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
@@ -292,7 +293,10 @@ namespace systems::leal::campello_gpu {
         // resets. VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allows
         // individual sets to be freed when cache entries are evicted.
         // See Device::createBindGroup(persistent=true) and BindGroup::~BindGroup().
-        VkDescriptorPool persistentDescriptorPool = VK_NULL_HANDLE;
+        // Another one is made when they are full.
+        std::vector<VkDescriptorPool> persistentDescriptorPools;
+        /// A set from one of them. Null when there is no memory left.
+        VkDescriptorSet allocatePersistentSet(VkDescriptorSetLayout layout, VkDescriptorPool& pool);
         std::mutex       persistentDescriptorMutex;  // allocating and freeing, on any thread
 
 #ifdef __ANDROID__
@@ -480,6 +484,14 @@ namespace systems::leal::campello_gpu {
         // Upload and download copies, staging memory and the destruction of
         // dropped objects: everything that depends on what the GPU has done.
         Transfers transfers;
+        // Gone once `transfers` takes nothing any more: see DeviceOwner.
+        std::shared_ptr<void> alive = std::make_shared<char>();
+        /// Runs `destroy` once the GPU can't use what it destroys.
+        void dropLater(std::function<void()> destroy) {
+            Transfers::Dropped dropped;
+            dropped.other = std::move(destroy);
+            transfers.drop(std::move(dropped));
+        }
         // Results waiting for Device::processEvents().
         detail::EventQueue events;
         // The legacy swapchain went out of date (seen while presenting or

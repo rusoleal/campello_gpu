@@ -2,8 +2,6 @@
 
 All notable changes to campello_gpu are documented here.
 
-## [Unreleased]
-
 ## [1.0.0] - 2026-12-29
 
 Every function is either blocking or non-blocking, the same on every backend, and says so in its comment. The README has the table ("Blocking and non-blocking calls"). Some calls had to change for that, hence the major version.
@@ -17,6 +15,7 @@ Every function is either blocking or non-blocking, the same on every backend, an
 - Vulkan: a device's own swapchain is rebuilt after a resize in `createCommandEncoder()`, not in `submit()`.
 - WebGPU: `mapRead` and `mapWrite` buffers are ordinary ones that are never mapped themselves, so a submit may use one while a download of it is under way.
 - **Vulkan on Android: a `Surface` shows its frames in order** (FIFO, 4 images) instead of only the newest (MAILBOX, 3 images). MAILBOX dropped one of two frames that finished within a refresh, so movement jumped: in a city game on a Galaxy Tab S7 FE 16% of the frames moved the camera by a wrong step, now 8%, at the same frame rate. Desktop Linux keeps MAILBOX.
+- `RenderPassEncoder::setVertexBuffer()`, `setIndexBuffer()`, `setBindGroup()` and `setPipeline()` take their `shared_ptr` by reference: no reference counting per call. Code that calls them compiles as it is.
 
 ### Added
 - **`Device::processEvents()`**, see above. Destroying the `Device` calls the callbacks still waiting with a failure.
@@ -31,7 +30,10 @@ Every function is either blocking or non-blocking, the same on every backend, an
 
 ### Fixed
 - **Vulkan: `Texture::upload()` and `Buffer::upload()` don't wait for the GPU.** They submitted their copy and waited for it, and so for everything queued before it. A UI that uploads a changed label every frame did that while holding the frame lock, so a thread drawing something else couldn't start its next frame. In a city game with 7,000 houses on a Galaxy Tab S7 FE, the whole town went from 28 to 58 fps and the streets from 32 to 49 with textures alone.
-- **Vulkan: buffers, textures and views dropped while the GPU uses them are destroyed once it's done.** A buffer dropped right after its submit was freed under it (`Readback.ShortLivedFilledBuffersKeepTheirOwnContents` failed on Adreno).
+- **Dropping any object while the GPU uses it is safe on every backend.** Vulkan and Direct3D 12 destroy it once the GPU is done: buffers, textures, views, pipelines, samplers, query sets, persistent bind groups and acceleration structures. An application needs no `waitForIdle()` before it replaces or destroys them. A buffer dropped right after its submit was freed under it (`Readback.ShortLivedFilledBuffersKeepTheirOwnContents` failed on Adreno).
+- Vulkan: objects may be dropped after their `Device`.
+- Vulkan: any number of persistent bind groups. `createBindGroup(..., persistent = true)` returned `nullptr` after 512 (or fewer, with many textures each) on drivers that keep to the descriptor pool's size.
+- **Vulkan: binding costs less.** A render pass skips vertex and index buffers that are already bound, and gives the driver neighbouring vertex slots in one call, when a draw needs them.
 - **Vulkan: frames are presented on a queue of their own** where the GPU has a second one. Presenting takes 2 to 3 ms on Adreno 642L, and every upload and submit of the other threads waited for it. What uploads and dropped objects need to remember has its own lock too, not the queue's.
 - **Vulkan: fences, command buffers and timers are used again** instead of created and destroyed for every submit, and a submit with a `Fence` is one submission, not two. Starting a frame takes about 40% less processor time on Adreno.
 - Vulkan: `Fence::wait()` returns, and `didFail()` is true, after a submit the driver refused; it waited for ever.

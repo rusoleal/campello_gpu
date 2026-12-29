@@ -1,14 +1,17 @@
 #pragma once
 
+#include "../common/device_owner.hpp"
 #include <memory>
 #include <vulkan/vulkan.h>
 
 namespace systems::leal::campello_gpu
 {
+    struct DeviceData;
     class PipelineLayout;
 
     struct RenderPipelineHandle
     {
+        detail::DeviceOwner<DeviceData> owner;
         VkDevice         device;
         VkPipeline       pipeline;
         VkPipelineLayout pipelineLayout;

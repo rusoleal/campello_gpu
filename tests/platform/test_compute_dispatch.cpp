@@ -15,6 +15,7 @@
 #include <campello_gpu/pipeline_layout.hpp>
 #include <campello_gpu/shader_module.hpp>
 #include <campello_gpu/fence.hpp>
+#include <campello_gpu/validation_diagnostics.hpp>
 #include <campello_gpu/descriptors/bind_group_descriptor.hpp>
 #include <campello_gpu/descriptors/bind_group_layout_descriptor.hpp>
 #include <campello_gpu/descriptors/compute_pipeline_descriptor.hpp>
@@ -197,4 +198,120 @@ TEST(ComputeDispatch, WritesStorageBufferWaitedWithWaitForIdle) {
     if (!device) GTEST_SKIP() << "No device on this platform";
     expectResults(runDispatch(device, false));
 }
+
+namespace {
+
+struct Doubler {
+    std::shared_ptr<BindGroupLayout> bindGroupLayout;
+    std::shared_ptr<ComputePipeline> pipeline;
+    std::shared_ptr<Buffer> params, input, output;
+    std::shared_ptr<BindGroup> group;
+
+    Doubler(Device& device, uint32_t add) {
+        auto module = device.createShaderModule(reinterpret_cast<const uint8_t*>(kComputeSpirv), sizeof(kComputeSpirv));
+        BindGroupLayoutDescriptor layoutDesc{};
+        layoutDesc.entries = {
+            {0, ShaderStage::compute, EntryObjectType::buffer, {{false, sizeof(Params), EntryObjectBufferType::uniform}}},
+            {1, ShaderStage::compute, EntryObjectType::buffer, {{false, 0, EntryObjectBufferType::readOnlyStorage}}},
+            {2, ShaderStage::compute, EntryObjectType::buffer, {{false, 0, EntryObjectBufferType::storage}}},
+        };
+        bindGroupLayout = device.createBindGroupLayout(layoutDesc);
+        PipelineLayoutDescriptor pipelineLayoutDesc{};
+        pipelineLayoutDesc.bindGroupLayouts = {bindGroupLayout};
+        ComputePipelineDescriptor pipelineDesc{};
+        pipelineDesc.compute.module = module;
+        pipelineDesc.compute.entryPoint = "main";
+        pipelineDesc.layout = device.createPipelineLayout(pipelineLayoutDesc);  // only the pipeline keeps it
+        pipeline = device.createComputePipeline(pipelineDesc);
+
+        Params values{kCount, add, 0, 0};
+        std::vector<uint32_t> inputs(kCount);
+        for (uint32_t i = 0; i < kCount; ++i) inputs[i] = i;
+        params = device.createBuffer(sizeof(Params), BufferUsage::uniform, &values);
+        input = device.createBuffer(kBytes, BufferUsage::storage, inputs.data());
+        output = device.createBuffer(kBytes, BufferUsage::storage | BufferUsage::copySrc);
+        group = makeGroup(device);
+    }
+
+    std::shared_ptr<BindGroup> makeGroup(Device& device) const {
+        BindGroupDescriptor desc{};
+        desc.layout = bindGroupLayout;
+        desc.entries = {
+            {0, BufferBinding{params, 0, sizeof(Params)}},
+            {1, BufferBinding{input, 0, kBytes}},
+            {2, BufferBinding{output, 0, kBytes}},
+        };
+        return device.createBindGroup(desc, /*persistent=*/true);
+    }
+
+    static constexpr uint64_t kBytes = kCount * sizeof(uint32_t);
+};
+
+}  // namespace
+
+// Everything a submitted command buffer uses is dropped before the GPU gets to
+// it: pipeline, layouts, persistent bind group and buffers.
+TEST(ComputeDispatch, EverythingDroppedRightAfterSubmit) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "No Vulkan device";
+    resetValidationErrorCount();
+    constexpr uint64_t kBig = 64ull << 20;
+    auto a = device->createBuffer(kBig, BufferUsage::copySrc | BufferUsage::copyDst);
+    auto b = device->createBuffer(kBig, BufferUsage::copySrc | BufferUsage::copyDst);
+    ASSERT_TRUE(a && b);
+    for (uint32_t round = 0; round < 6; ++round) {
+        auto readback = device->createBuffer(Doubler::kBytes, BufferUsage::copyDst | BufferUsage::mapRead);
+        auto fence = device->createFence();
+        {
+            Doubler work(*device, round);
+            ASSERT_TRUE(work.pipeline && work.group && readback && fence);
+            auto encoder = device->createCommandEncoder();
+            for (int i = 0; i < 8; ++i) encoder->copyBufferToBuffer(a, 0, b, 0, kBig);  // keeps the GPU busy
+            auto pass = encoder->beginComputePass();
+            pass->setPipeline(work.pipeline);
+            pass->setBindGroup(0, work.group, {}, 0, 0);
+            pass->dispatchWorkgroups(kCount, 1, 1);
+            pass->end();
+            encoder->copyBufferToBuffer(work.output, 0, readback, 0, Doubler::kBytes);
+            device->submit(encoder->finish(), fence);
+        }
+        // New ones could take the place of what was dropped.
+        Doubler other(*device, 1000);
+        ASSERT_TRUE(fence->wait());
+        std::vector<uint32_t> out(kCount);
+        ASSERT_TRUE(readback->download(0, Doubler::kBytes, out.data()));
+        for (uint32_t i = 0; i < kCount; ++i) ASSERT_EQ(out[i], i * 2 + round) << "round " << round;
+    }
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
+// More persistent bind groups than one descriptor pool holds.
+TEST(ComputeDispatch, ManyPersistentBindGroups) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "No Vulkan device";
+    resetValidationErrorCount();
+    Doubler work(*device, 1);
+    std::vector<std::shared_ptr<BindGroup>> groups;
+    for (int i = 0; i < 3000; ++i) {
+        groups.push_back(work.makeGroup(*device));
+        ASSERT_NE(groups.back(), nullptr) << i;
+    }
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
+
+// Dropped after their device: nothing to give back any more.
+TEST(ComputeDispatch, ObjectsMayOutliveTheirDevice) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "No Vulkan device";
+    Doubler work(*device, 1);
+    auto pipeline = work.pipeline;
+    auto group = work.group;
+    ASSERT_TRUE(pipeline && group);
+    work.pipeline.reset(); work.group.reset(); work.bindGroupLayout.reset();
+    work.params.reset(); work.input.reset(); work.output.reset();
+    device.reset();
+    pipeline.reset();
+    group.reset();
+}
+
 #endif

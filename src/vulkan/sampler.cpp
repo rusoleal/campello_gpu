@@ -1,3 +1,4 @@
+#include "common.hpp"
 #include <campello_gpu/sampler.hpp>
 #include "sampler_handle.hpp"
 
@@ -9,8 +10,10 @@ Sampler::Sampler(void *pd) {
 
 Sampler::~Sampler() {
     auto handle = (SamplerHandle *)native;
-
-    vkDestroySampler(handle->device, handle->sampler, nullptr);
-
+    if (auto *owner = handle->owner.get()) {
+        owner->dropLater([device = handle->device, sampler = handle->sampler] {
+            vkDestroySampler(device, sampler, nullptr);
+        });
+    }
     delete handle;
 }

@@ -8,8 +8,8 @@ ComputePipeline::ComputePipeline(void* data) : native(data) {}
 ComputePipeline::~ComputePipeline() {
     if (!native) return;
     auto* h = static_cast<ComputePipelineHandle*>(native);
-    if (h->pso)           h->pso->Release();
-    if (h->rootSignature) h->rootSignature->Release();
+    releaseLater(h->owner, h->pso);
+    releaseLater(h->owner, h->rootSignature);
     delete h;
 }
 
