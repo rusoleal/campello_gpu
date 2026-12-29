@@ -88,4 +88,54 @@ TEST(Device, ScheduleNextPresentConcurrentWithNullClearDoesNotRace) {
         << "command buffer/encoder creation failed mid-race";
 }
 
+
+// TEMPORARY probe: Metal alone, without campello_gpu.
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+static void metalOnly(const char* name, int threads, bool lockTextures, bool render) {
+    auto* device = MTL::CreateSystemDefaultDevice();
+    auto* queue  = device->newCommandQueue(4096);
+    std::atomic<int> noTexture{0}, noCommands{0}, failed{0};
+    std::mutex mutex;
+    std::vector<std::thread> all;
+    for (int t = 0; t < threads; ++t) all.emplace_back([&] {
+        for (int i = 0; i < 180 / threads; ++i) {
+            auto* pool = NS::AutoreleasePool::alloc()->init();
+            auto* d = MTL::TextureDescriptor::alloc()->init();
+            d->setTextureType(MTL::TextureType2D); d->setPixelFormat(MTL::PixelFormatRGBA8Unorm);
+            d->setWidth(64); d->setHeight(64); d->setStorageMode(MTL::StorageModePrivate); d->setUsage(MTL::TextureUsageRenderTarget);
+            MTL::Texture* texture;
+            if (lockTextures) { std::lock_guard<std::mutex> l(mutex); texture = device->newTexture(d); } else texture = device->newTexture(d);
+            d->release();
+            if (!texture) ++noTexture;
+            else if (render) {
+                auto* c = queue->commandBuffer();
+                auto* p = MTL::RenderPassDescriptor::alloc()->init();
+                p->colorAttachments()->object(0)->setTexture(texture);
+                p->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+                p->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+                auto* e = c ? c->renderCommandEncoder(p) : nullptr;
+                p->release();
+                if (!e) ++noCommands;
+                else { e->endEncoding(); c->commit(); if (i % 10 == 9) { c->waitUntilCompleted(); if (c->status() == MTL::CommandBufferStatusError) ++failed; } }
+            }
+            if (texture) texture->release();
+            pool->release();
+        }
+    });
+    for (auto& t : all) t.join();
+    printf("PROBE %s: no texture %d, no commands %d, failed %d of 180\n", name, noTexture.load(), noCommands.load(), failed.load());
+    queue->release(); device->release();
+}
+TEST(FrameRing, ProbeMetalAlone) {
+    for (int round = 0; round < 3; ++round) {
+        metalOnly("1 thread", 1, false, true);
+        metalOnly("3 threads, only textures", 3, false, false);
+        metalOnly("3 threads", 3, false, true);
+        metalOnly("3 threads, textures one at a time", 3, true, true);
+    }
+    ADD_FAILURE() << "to print the probe";
+}
 #endif // __APPLE__
