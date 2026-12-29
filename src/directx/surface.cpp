@@ -96,8 +96,8 @@ void SurfaceData::releaseBuffers() {
 
 SurfaceData::~SurfaceData() {
     // The last frame presented here may still be executing (e.g. a window
-    // closed right after a frame). Once the frame ring retires the command
-    // buffer that presented it, this is a no-op.
+    // closed right after a frame). When DeviceData::inFlight gives up the
+    // command buffer that presented it, this is a no-op.
     if (deviceData) deviceData->waitForFenceValue(lastSubmitFence, "Surface::~Surface");
     acquiredView.reset();
     releaseBuffers();

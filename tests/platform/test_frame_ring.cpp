@@ -396,8 +396,7 @@ TEST(FrameRing, ConcurrentTextureUploadDuringFrameSubmissionDoesNotCrash) {
     EXPECT_FALSE(uploadFailed.load());
 }
 
-// Single-threaded on the web; Direct3D 12 records on one thread at a time.
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(__EMSCRIPTEN__)  // single-threaded there
 
 // A thread that records (a game drawing its world) doesn't hold up another
 // one (a UI drawing its window), nor makes it skip a frame.
@@ -439,7 +438,7 @@ TEST(FrameRing, ThreadsDrawTheirOwnTextures) {
     const uint64_t errorsBefore = validationErrorCount();
     constexpr int      kThreads = 3, kFrames = 60;
     constexpr uint32_t kSize = 64;
-    std::atomic<int> failed{0}, wrong{0};
+    std::atomic<int> noTexture{0}, noEncoder{0}, noPass{0}, noDownload{0}, wrong{0};
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
@@ -448,7 +447,8 @@ TEST(FrameRing, ThreadsDrawTheirOwnTextures) {
                     TextureType::tt2d, PixelFormat::rgba8unorm, kSize, kSize, 1, 1, 1,
                     static_cast<TextureUsage>(int(TextureUsage::renderTarget) | int(TextureUsage::copySrc)));
                 auto encoder = device->createCommandEncoder();
-                if (!texture || !encoder) { ++failed; continue; }
+                if (!texture) { ++noTexture; continue; }
+                if (!encoder) { ++noEncoder; continue; }
                 const int value = (t * 80 + f) % 256;
                 BeginRenderPassDescriptor pass{};
                 ColorAttachment color{};
@@ -459,12 +459,12 @@ TEST(FrameRing, ThreadsDrawTheirOwnTextures) {
                 color.clearValue[3] = 1.f;
                 pass.colorAttachments = {color};
                 auto renderPass = encoder->beginRenderPass(pass);
-                if (!renderPass) { ++failed; continue; }
+                if (!renderPass) { ++noPass; continue; }
                 renderPass->end();
                 device->submit(encoder->finish());
                 if (f % 10 != 9) continue;  // dropped while the GPU may still draw it
                 std::vector<uint8_t> pixels(kSize * kSize * 4);
-                if (!texture->download(0, 0, pixels.data(), pixels.size())) { ++failed; continue; }
+                if (!texture->download(0, 0, pixels.data(), pixels.size())) { ++noDownload; continue; }
                 for (size_t i = 0; i < pixels.size(); i += 4)
                     if (std::abs(int(pixels[i]) - value) > 1) { ++wrong; break; }
             }
@@ -472,7 +472,10 @@ TEST(FrameRing, ThreadsDrawTheirOwnTextures) {
     }
     for (auto& t : threads) t.join();
     device->waitForIdle();
-    EXPECT_EQ(failed, 0);
+    EXPECT_EQ(noTexture, 0);
+    EXPECT_EQ(noEncoder, 0);
+    EXPECT_EQ(noPass, 0);
+    EXPECT_EQ(noDownload, 0);
     EXPECT_EQ(wrong, 0);
     EXPECT_EQ(validationErrorCount(), errorsBefore);
 }

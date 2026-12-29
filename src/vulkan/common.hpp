@@ -30,6 +30,7 @@
 #include "recycler.hpp"
 #include "pipeline_cache.hpp"
 #include "transfers.hpp"
+#include "../common/frame_lock.hpp"
 #include "lane.hpp"
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
@@ -497,51 +498,10 @@ namespace systems::leal::campello_gpu {
         struct AhbConverter *ahbConverter = nullptr;
 #endif
 
-        // ── Frame lock: only for a device with a window of its own ──────
-        //
-        // createDevice() with a native window makes a swapchain that belongs
-        // to the device: its images, semaphores and rebuilding assume one
-        // recording at a time. So with one, createCommandEncoder() takes this
-        // lock, released when that encoder's command buffer is submitted (or
-        // given up). Without one, which is how campello_widgets and anything
-        // that uses Surface works, threads record at the same time, each in
-        // its Lane.
-        //
-        // Recursive for the owning thread (a thread may create a second
-        // encoder before submitting the first), and releasable from any
-        // thread. Never acquire it while holding gpu_mutex.
-        bool                    ownsWindow = false;
-        std::mutex              frameLockMutex;
-        std::condition_variable frameLockCv;
-        std::thread::id         frameLockOwner;      // default id = unowned
-        uint32_t                frameLockDepth = 0;  // outstanding holds by the owner
-
-        /// Waits (bounded, like the other ring waits) until no other thread
-        /// is recording. Returns false on timeout: the caller skips the frame.
-        /// With `mayWait` false: returns false instead of waiting.
-        bool acquireFrameLock(bool mayWait) {
-            std::unique_lock<std::mutex> lock(frameLockMutex);
-            const auto self = std::this_thread::get_id();
-            auto free = [&] { return frameLockDepth == 0 || frameLockOwner == self; };
-            if (!free()) {
-                if (!mayWait) return false;
-                detail::WaitScope wait("Device::createCommandEncoder");
-                if (!frameLockCv.wait_for(lock, std::chrono::nanoseconds(kWaitTimeoutNs), free)) return false;
-            }
-            frameLockOwner = self;
-            ++frameLockDepth;
-            return true;
-        }
-
-        /// Releases one hold (from any thread).
-        void releaseFrameLock() {
-            {
-                std::lock_guard<std::mutex> lock(frameLockMutex);
-                if (frameLockDepth == 0) return;
-                if (--frameLockDepth == 0) frameLockOwner = std::thread::id();
-            }
-            frameLockCv.notify_all();
-        }
+        // Only for a device with a window of its own: see FrameLock. Never
+        // acquire it while holding gpu_mutex.
+        bool              ownsWindow = false;
+        detail::FrameLock frameLock;
 
         /// The calling thread's lane, made (or taken over from a thread that
         /// stopped recording a while ago) at its first encoder.

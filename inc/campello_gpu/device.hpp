@@ -832,7 +832,8 @@ namespace systems::leal::campello_gpu
          * Several threads may each record with an encoder of their own at the
          * same time. What one of them draws or writes, another may use in
          * work it submits after that was submitted.
-         * **Not on Direct3D 12 yet**: record on one thread at a time there.
+         * A device with a window of its own takes one at a time on Vulkan and
+         * Direct3D 12.
          *
          * **Blocking**: may wait for the GPU to finish an earlier submit when
          * too many are still running, and for the device's own window, if it has one.

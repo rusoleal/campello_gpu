@@ -126,6 +126,6 @@ void DeviceData::endRecording(uint64_t &recording, const std::shared_ptr<Lane> &
     }
     if (holdsFrameLock) {
         holdsFrameLock = false;
-        releaseFrameLock();
+        frameLock.release();
     }
 }

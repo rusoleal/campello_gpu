@@ -59,8 +59,7 @@ namespace systems::leal::campello_gpu {
 // Drains and prints every pending D3D12 debug-layer message (see
 // DeviceData::infoQueue's doc comment for why this polls instead of using
 // ID3D12InfoQueue1's callback). Called once per submit() — best-effort:
-// submit() no longer blocks until the GPU is idle (see
-// DeviceData::beginFrameRing()'s doc comment), so messages from THIS
+// submit() doesn't wait for the GPU, so messages from THIS
 // frame's GPU work may not be queued yet; this still drains whatever has
 // accumulated from prior frames' work.
 static void drainDebugMessages(DeviceData* d) {
@@ -531,10 +530,9 @@ Device::~Device() {
     // Undelivered results are given up; their callbacks may drop resources.
     d->events.cancel();
 
-    // Retire the frame ring while the fence still exists: a retained command
-    // buffer may hold the last reference to a Surface, whose destructor waits
-    // on that fence.
-    for (auto& cb : d->genCommandBuffer) cb.reset();
+    // Retire the submitted command buffers while the fence still exists: one
+    // may hold the last reference to a Surface, whose destructor waits on it.
+    d->inFlight.clear();
     // The GPU is idle: every resource still waiting for it (deferRelease()).
     d->collectReleases(/*everything=*/true);
     d->releaseUploads();
@@ -2064,44 +2062,56 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     auto* d   = static_cast<DeviceData*>(native);
     auto* dev = d->device;
 
+    if (d->swapChain && !d->frameLock.acquire(mayWait, DeviceData::kFrameLockTimeoutNs)) return nullptr;
+    struct Release {  // the frame lock, if this fails
+        DeviceData* d;
+        ~Release() { if (d && d->swapChain) d->frameLock.release(); }
+    } onFailure{d};
+
     // Must run before anything below references renderTargets[frameIndex]
     // (the PRESENT->RENDER_TARGET barrier a few lines down) — see
     // DeviceData::ensureSwapchainSize()'s doc comment.
     if (!d->ensureSwapchainSize(mayWait, "Device::createCommandEncoder")) return nullptr;
-    if (!mayWait && !d->isDone(d->genFenceValue[(d->currentFrameGen.load() + 1) % DeviceData::kFramesInFlight]))
-        return nullptr;
     if (!d->frameLatency.claim(mayWait, "Device::createCommandEncoder")) return nullptr;
 
-    // Frame-in-flight ring rotation — see DeviceData::beginFrameRing()'s
-    // doc comment for the full design/correctness rationale. Must run
-    // before any GPU work for the new frame is recorded.
-    UINT gen = d->beginFrameRing(mayWait);
-    if (gen == DeviceData::kInvalidGen) return nullptr;
+    // The oldest submitted command buffer, once the GPU is done with it. Waits
+    // for that only when there are kMaxInFlight: the CPU gets that much of a
+    // head start.
+    std::shared_ptr<CommandBuffer> retiring;
+    {
+        std::unique_lock<std::mutex> lock(d->submitMutex);
+        while (d->inFlight.size() >= DeviceData::kMaxInFlight && !d->isDone(d->inFlight.front().first)) {
+            if (!mayWait) return nullptr;
+            const UINT64 oldest = d->inFlight.front().first;
+            lock.unlock();
+            d->waitForFenceValue(oldest, "Device::createCommandEncoder");
+            lock.lock();
+        }
+        if (!d->inFlight.empty() && d->isDone(d->inFlight.front().first)) {
+            retiring = std::move(d->inFlight.front().second);
+            d->inFlight.pop_front();
+        }
+    }
+    d->collectReleases();
 
-    // Reclaim this ring slot's D3D12 command allocator/list/query-heap/
-    // readback-buffer for reuse (Reset() instead of Create()) rather than
-    // paying for fresh CreateCommandAllocator/CreateCommandList/
-    // CreateQueryHeap/CreateCommittedResource driver calls every frame —
-    // measured at ~3ms/frame of avoidable CPU-side overhead on top of
-    // beginFrameRing()'s own fence wait. beginFrameRing()'s wait above
-    // just confirmed the GPU is done with whatever this slot last
-    // submitted, which is exactly the precondition
-    // ID3D12CommandAllocator::Reset() requires.
+    // Reuse its D3D12 command allocator/list/query-heap/readback-buffer
+    // (Reset() instead of Create()) rather than paying for fresh
+    // CreateCommandAllocator/CreateCommandList/CreateQueryHeap/
+    // CreateCommittedResource driver calls every frame — measured at
+    // ~3ms/frame of avoidable CPU-side overhead. The GPU is done with it,
+    // which is what ID3D12CommandAllocator::Reset() requires.
     //
     // The retiring CommandBuffer's D3D12 objects are stolen (not copied)
     // out of its handle — its own fields are nulled so its destructor,
     // which runs when `retiring` goes out of scope below, releases only
     // stagingResources (genuinely per-frame, not pooled) and not these 4
-    // objects, avoiding a double free. This hand-off happens here (in
-    // Device::createCommandEncoder(), not DeviceData::beginFrameRing())
-    // because only Device/CommandEncoder have friend access to
-    // CommandBuffer::native.
+    // objects, avoiding a double free.
     ID3D12CommandAllocator*    alloc          = nullptr;
     ID3D12GraphicsCommandList* list           = nullptr;
     ID3D12QueryHeap*           timestampHeap  = nullptr;
     ID3D12Resource*            readbackBuffer = nullptr;
 
-    if (auto retiring = std::move(d->genCommandBuffer[gen])) {
+    if (retiring) {
         // The GPU has finished this command buffer, so its timestamps are readable
         // without waiting. This is the time for the whole command list, which holds
         // all of a frame's passes, so it's what getPassPerformanceStats() reports.
@@ -2131,7 +2141,7 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
         if (FAILED(alloc->Reset())) return nullptr;
         if (FAILED(list->Reset(alloc, nullptr))) return nullptr;
     } else {
-        // First-ever use of this ring slot — nothing to reclaim yet.
+        // Nothing to reuse yet.
         if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                 IID_PPV_ARGS(&alloc)))) return nullptr;
         if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2158,7 +2168,7 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     // Timestamp query resources for GPU timing — reused as-is when
     // reclaimed above (EndQuery()/ResolveQueryData() overwrite their
     // contents fresh every frame, no Reset() needed), created fresh only
-    // on this ring slot's first use.
+    // when there was nothing to reuse.
     if (!timestampHeap) {
         D3D12_QUERY_HEAP_DESC queryHeapDesc = {};
         queryHeapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -2196,7 +2206,8 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     h->timestampQueryHeap = timestampHeap;
     h->timestampReadbackBuffer = readbackBuffer;
     h->timestampFrequency = static_cast<double>(freq);
-    ++d->recordings;
+    h->recording = d->beginRecording();
+    onFailure.d = nullptr;  // the encoder holds it now
     
     // Write start timestamp if query heap was created
     if (timestampHeap) {
@@ -2219,6 +2230,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     auto* h  = static_cast<CommandBufferHandle*>(commandBuffer->native);
     auto* d  = h->deviceData;
 
+    const uint64_t recording = h->recording;
     ID3D12CommandList* lists[] = { h->cmdList };
     std::unique_lock<std::mutex> submitLock(d->submitMutex);
     d->queue->ExecuteCommandLists(1, lists);
@@ -2238,24 +2250,18 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         d->queue->Signal(fenceData->fence, fenceData->value);
     }
 
-    // Signal (don't wait) the device fence and record it against this ring
-    // slot, with or without a caller's fence: beginFrameRing() waits for it,
-    // and reclaims this generation's pending descriptor-heap slots, once the
-    // slot comes back around (kFramesInFlight submits from now). See its doc
-    // comment for the full design. genCommandBuffer keeps this
-    // CommandBuffer's D3D12 command list/allocator/staging resources alive
-    // until then — releasing them while the GPU may still be executing from
-    // them is undefined behavior.
+    // Signal (don't wait) the device fence, with or without a caller's fence:
+    // createCommandEncoder() waits for it, and what this command buffer uses
+    // is released after it. The command buffer itself is kept until then.
     ++d->fenceValue;
     d->queue->Signal(d->fence, d->fenceValue);
     h->serial = d->fenceValue;
     for (auto& written : h->copiedInto) *written = h->serial;
-    if (h->recording) { h->recording = false; --d->recordings; }
-    UINT gen = d->currentFrameGen.load();
-    d->genFenceValue[gen]    = d->fenceValue;
-    // Released after the lock: the previous one may drop resources.
-    std::shared_ptr<CommandBuffer> previous = std::exchange(d->genCommandBuffer[gen], std::move(commandBuffer));
+    const bool recorded = std::exchange(h->recording, 0) != 0;
+    if (recorded) d->recordings.erase(recording);
+    d->inFlight.emplace_back(d->fenceValue, std::move(commandBuffer));
     submitLock.unlock();
+    if (recorded && d->swapChain) d->frameLock.release();
 
 #ifdef _DEBUG
     // Best-effort: this overload doesn't block on waitForGpu(), so messages

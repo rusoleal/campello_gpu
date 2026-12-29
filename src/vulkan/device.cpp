@@ -3025,13 +3025,13 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     auto deviceData = (DeviceData *)this->native;
 
     const bool ownsWindow = deviceData->ownsWindow;
-    if (ownsWindow && !deviceData->acquireFrameLock(mayWait)) {
+    if (ownsWindow && !deviceData->frameLock.acquire(mayWait, DeviceData::kWaitTimeoutNs)) {
         return nullptr;  // another thread held it for kWaitTimeoutNs: skip this frame
     }
     if (deviceData->swapchainOutOfDate) {
         const uint64_t last = deviceData->transfers.lastSubmitted();
         if (!mayWait && !deviceData->transfers.isDone(last)) {
-            deviceData->releaseFrameLock();
+            deviceData->frameLock.release();
             return nullptr;
         }
         deviceData->transfers.waitFor(last, "Device::createCommandEncoder");
@@ -3046,7 +3046,7 @@ std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {
     // on the next refresh instead of hanging.
     auto commands = slot != DeviceData::kInvalidSlot ? deviceData->recycler->commands() : nullptr;
     if (!commands) {
-        if (ownsWindow) deviceData->releaseFrameLock();
+        if (ownsWindow) deviceData->frameLock.release();
         return nullptr;
     }
     deviceData->transfers.collect();
