@@ -36,6 +36,7 @@ void RenderPassEncoder::draw(uint32_t vertexCount, uint32_t instanceCount,
     // when recording without a bound pipeline. Guard it the same way
     // setBindGroup()/setPushConstants() already guard on pipelineLayout below.
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
+    data->bindVertexBuffers();
     vkCmdDraw(data->commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
@@ -44,6 +45,7 @@ void RenderPassEncoder::drawIndexed(uint32_t indexCount, uint32_t instanceCount,
                                      uint32_t firstInstance) {
     auto data = (RenderPassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
+    data->bindVertexBuffers();
     vkCmdDrawIndexed(data->commandBuffer, indexCount, instanceCount,
                      firstVertex, static_cast<int32_t>(baseVertex), firstInstance);
 }
@@ -54,6 +56,7 @@ void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer,
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
     auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndirectCommand)=16
+    data->bindVertexBuffers();
     vkCmdDrawIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 16);
 }
 
@@ -63,6 +66,7 @@ void RenderPassEncoder::drawIndexedIndirect(std::shared_ptr<Buffer> indirectBuff
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
     auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndexedIndirectCommand)=20
+    data->bindVertexBuffers();
     vkCmdDrawIndexedIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 20);
 }
 
@@ -225,7 +229,7 @@ void RenderPassEncoder::endOcclusionQuery() {
     vkCmdEndQuery(data->commandBuffer, data->queryPool, 0);
 }
 
-void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setIndexBuffer(const std::shared_ptr<Buffer>& buffer,
                                         IndexFormat indexFormat,
                                         uint64_t offset, int64_t size) {
     auto data      = (RenderPassEncoderHandle *)native;
@@ -233,10 +237,14 @@ void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer,
     VkIndexType vkType = (indexFormat == IndexFormat::uint16)
                              ? VK_INDEX_TYPE_UINT16
                              : VK_INDEX_TYPE_UINT32;
+    if (data->indexBuffer == bufHandle->buffer && data->indexOffset == offset && data->indexType == vkType) return;
+    data->indexBuffer = bufHandle->buffer;
+    data->indexOffset = offset;
+    data->indexType   = vkType;
     vkCmdBindIndexBuffer(data->commandBuffer, bufHandle->buffer, offset, vkType);
 }
 
-void RenderPassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup> bindGroup,
+void RenderPassEncoder::setBindGroup(uint32_t index, const std::shared_ptr<BindGroup>& bindGroup,
                                       const std::vector<uint32_t> &dynamicOffsets,
                                       uint64_t dynamicOffsetsStart,
                                       uint64_t dynamicOffsetsLength) {
@@ -281,7 +289,7 @@ void RenderPassEncoder::setPushConstants(ShaderStage stages, uint32_t offset, ui
     vkCmdPushConstants(data->commandBuffer, data->pipelineLayout, stageFlags, offset, size, pushData);
 }
 
-void RenderPassEncoder::setPipeline(std::shared_ptr<RenderPipeline> pipeline) {
+void RenderPassEncoder::setPipeline(const std::shared_ptr<RenderPipeline>& pipeline) {
     if (!native) return;
     if (!pipeline) return;
     auto data = (RenderPassEncoderHandle *)native;
@@ -308,11 +316,15 @@ void RenderPassEncoder::setStencilReference(uint32_t reference) {
                              reference);
 }
 
-void RenderPassEncoder::setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setVertexBuffer(uint32_t slot, const std::shared_ptr<Buffer>& buffer,
                                          uint64_t offset, int64_t size) {
     auto data      = (RenderPassEncoderHandle *)native;
     auto bufHandle = (VulkanBufferHandle *)buffer->native;
-    vkCmdBindVertexBuffers(data->commandBuffer, slot, 1, &bufHandle->buffer, &offset);
+    if (slot >= RenderPassEncoderHandle::kVertexSlots) return;
+    if (data->vertexBuffers[slot] == bufHandle->buffer && data->vertexOffsets[slot] == offset) return;
+    data->vertexBuffers[slot] = bufHandle->buffer;
+    data->vertexOffsets[slot] = offset;
+    data->changedVertexSlots |= 1u << slot;
 }
 
 void RenderPassEncoder::setViewport(float x, float y, float width, float height,

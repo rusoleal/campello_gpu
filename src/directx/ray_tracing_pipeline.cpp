@@ -10,11 +10,11 @@ RayTracingPipeline::RayTracingPipeline(void* data) : native(data) {}
 RayTracingPipeline::~RayTracingPipeline() {
     if (!native) return;
     auto* h = static_cast<RayTracingPipelineHandle*>(native);
-    if (h->hitGroupTable) h->hitGroupTable->Release();
-    if (h->missTable)     h->missTable->Release();
-    if (h->rayGenTable)   h->rayGenTable->Release();
-    if (h->rootSignature) h->rootSignature->Release();
-    if (h->soProps)       h->soProps->Release();
-    if (h->stateObject)   h->stateObject->Release();
+    releaseLater(h->owner, h->hitGroupTable);
+    releaseLater(h->owner, h->missTable);
+    releaseLater(h->owner, h->rayGenTable);
+    releaseLater(h->owner, h->rootSignature);
+    releaseLater(h->owner, h->soProps);
+    releaseLater(h->owner, h->stateObject);
     delete h;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -11,6 +12,25 @@ namespace systems::leal::campello_gpu {
     struct RenderPassEncoderHandle {
         VkCommandBuffer  commandBuffer;
         VkPipelineLayout pipelineLayout   = VK_NULL_HANDLE; ///< Cached from last setPipeline call.
+        // Vertex buffers wait here until a draw needs them: unchanged ones are
+        // skipped and neighbours go to the driver in one call. Binding is most
+        // of a draw's cost on Adreno. The buffers outlive the recording
+        // (Transfers::drop()).
+        static constexpr uint32_t kVertexSlots = 32;
+        VkBuffer         vertexBuffers[kVertexSlots] = {};
+        VkDeviceSize     vertexOffsets[kVertexSlots] = {};
+        uint32_t         changedVertexSlots = 0;  ///< One bit each.
+        VkBuffer         indexBuffer = VK_NULL_HANDLE;
+        VkDeviceSize     indexOffset = 0;
+        VkIndexType      indexType   = VK_INDEX_TYPE_UINT16;
+        void bindVertexBuffers() {
+            while (changedVertexSlots) {
+                const uint32_t first = std::countr_zero(changedVertexSlots);
+                const uint32_t count = std::countr_one(changedVertexSlots >> first);
+                vkCmdBindVertexBuffers(commandBuffer, first, count, vertexBuffers + first, vertexOffsets + first);
+                changedVertexSlots &= count == 32 ? 0u : ~(((1u << count) - 1u) << first);
+            }
+        }
         // Swapchain path
         VkImage          currentSwapchainImage = VK_NULL_HANDLE;
         bool             isSwapchain           = false;

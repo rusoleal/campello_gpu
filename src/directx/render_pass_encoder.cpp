@@ -198,7 +198,7 @@ void RenderPassEncoder::endOcclusionQuery() {
     h->cmdList->EndQuery(h->queryHeap, h->queryType, h->activeQueryIndex);
 }
 
-void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setIndexBuffer(const std::shared_ptr<Buffer>& buffer,
                                        IndexFormat indexFormat,
                                        uint64_t offset, int64_t size) {
     if (!native || !buffer || !buffer->native) return;
@@ -225,7 +225,7 @@ void RenderPassEncoder::setPushConstants(ShaderStage, uint32_t, uint32_t, const 
     // implementation here if/when a D3D12 caller needs it.
 }
 
-void RenderPassEncoder::setPipeline(std::shared_ptr<RenderPipeline> pipeline) {
+void RenderPassEncoder::setPipeline(const std::shared_ptr<RenderPipeline>& pipeline) {
     if (!native || !pipeline || !pipeline->native) return;
     auto* h   = static_cast<RenderPassEncoderHandle*>(native);
     auto* rph = static_cast<RenderPipelineHandle*>(pipeline->native);
@@ -254,7 +254,7 @@ void RenderPassEncoder::setStencilReference(uint32_t reference) {
     h->cmdList->OMSetStencilRef(reference);
 }
 
-void RenderPassEncoder::setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setVertexBuffer(uint32_t slot, const std::shared_ptr<Buffer>& buffer,
                                         uint64_t offset, int64_t size) {
     if (!native || !buffer || !buffer->native) return;
     auto* h  = static_cast<RenderPassEncoderHandle*>(native);
@@ -287,7 +287,7 @@ void RenderPassEncoder::setViewport(float x, float y, float width, float height,
     h->cmdList->RSSetViewports(1, &vp);
 }
 
-void RenderPassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup> bindGroup,
+void RenderPassEncoder::setBindGroup(uint32_t index, const std::shared_ptr<BindGroup>& bindGroup,
                                      const std::vector<uint32_t>& dynamicOffsets,
                                      uint64_t dynamicOffsetsStart,
                                      uint64_t dynamicOffsetsLength) {

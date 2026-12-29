@@ -1,3 +1,4 @@
+#include "common.hpp"
 #include <campello_gpu/bind_group.hpp>
 #include "bind_group_handle.hpp"
 
@@ -9,10 +10,11 @@ BindGroup::BindGroup(void *pd) {
 
 BindGroup::~BindGroup() {
     auto data = (BindGroupHandle *)native;
-    if (data->ownerDevice != VK_NULL_HANDLE && data->ownerPool != VK_NULL_HANDLE) {
-        std::lock_guard<std::mutex> lock(*data->ownerMutex);
-        vkFreeDescriptorSets(data->ownerDevice, data->ownerPool,
-                             1, &data->descriptorSet);
+    if (auto *owner = data->ownerPool != VK_NULL_HANDLE ? data->owner.get() : nullptr) {
+        owner->dropLater([owner, pool = data->ownerPool, set = data->descriptorSet] {
+            std::lock_guard<std::mutex> lock(owner->persistentDescriptorMutex);
+            vkFreeDescriptorSets(owner->device, pool, 1, &set);
+        });
     }
     delete data;
 }

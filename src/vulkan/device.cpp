@@ -527,6 +527,8 @@ Device::~Device()
         for (auto& lane : deviceData->lanes)
             for (auto& slot : lane->slots) slot.commands.reset();
         deviceData->transfers.shutdown();
+        // After it: a dropped pipeline may hold the last reference to its layout.
+        deviceData->alive.reset();
 
         for (auto sem : deviceData->renderFinishedSemaphores) {
             if (sem != VK_NULL_HANDLE)
@@ -561,9 +563,8 @@ Device::~Device()
         if (deviceData->surface != VK_NULL_HANDLE)
             vkDestroySurfaceKHR(getInstance(), deviceData->surface, nullptr);
 
-        if (deviceData->persistentDescriptorPool != VK_NULL_HANDLE)
-            vkDestroyDescriptorPool(deviceData->device,
-                                    deviceData->persistentDescriptorPool, nullptr);
+        for (VkDescriptorPool pool : deviceData->persistentDescriptorPools)
+            vkDestroyDescriptorPool(deviceData->device, pool, nullptr);
 
 #ifdef __ANDROID__
         destroyAhbConverter(deviceData);  // its pools, pipelines and imported buffers
@@ -1260,39 +1261,6 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
         }
     }
 
-    constexpr uint32_t kPersistentPoolSets = 512;
-    VkDescriptorPoolSize persistentPoolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  kPersistentPoolSets },
-        { VK_DESCRIPTOR_TYPE_SAMPLER,        kPersistentPoolSets },
-        // Persistent bind groups didn't need uniform-buffer capacity until a
-        // caller (campello_renderer's Vulkan-specific per-material
-        // MaterialUniforms binding) started writing a real UNIFORM_BUFFER
-        // entry into a persistent=true bind group — previously any buffer
-        // entry at a binding number the layout declared as a texture was
-        // silently dropped by createBindGroup()'s type filter, so this gap
-        // never got exercised. Without it, vkAllocateDescriptorSets() fails
-        // with "pAllocateInfo->pSetLayouts[0] binding N was created with
-        // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER but VkDescriptorPool ... was not
-        // created with any VkDescriptorPoolSize::type with
-        // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER".
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kPersistentPoolSets },
-        // Persistent compute bind groups (storage buffers and images) need
-        // room too. Without it the validation layer warns on allocation:
-        // Adreno allocates anyway, other drivers return
-        // VK_ERROR_OUT_OF_POOL_MEMORY or fail later.
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kPersistentPoolSets },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          kPersistentPoolSets },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPersistentPoolSets },
-    };
-    VkDescriptorPoolCreateInfo persistentPoolInfo{};
-    persistentPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    persistentPoolInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    persistentPoolInfo.maxSets       = kPersistentPoolSets;
-    persistentPoolInfo.poolSizeCount = uint32_t(std::size(persistentPoolSizes));
-    persistentPoolInfo.pPoolSizes    = persistentPoolSizes;
-    VkDescriptorPool persistentPool = VK_NULL_HANDLE;
-    vkCreateDescriptorPool(toReturn, &persistentPoolInfo, nullptr, &persistentPool);
-
     VkSemaphoreCreateInfo semInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     // renderFinishedSemaphores is sized per swapchain image, not per ring
     // slot — see its doc comment in common.hpp.
@@ -1329,7 +1297,6 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->imagesInFlight.assign(swapchainImages.size(), nullptr);
     deviceData->surfaceFormat            = surfaceFormats.empty() ? VkSurfaceFormatKHR{} : chosenFormat;
     deviceData->renderFinishedSemaphores = std::move(renderFinishedSemaphores);
-    deviceData->persistentDescriptorPool = persistentPool;
     deviceData->queueFamilyIndex         = static_cast<uint32_t>(queueFamilyIndex);
     deviceData->currentImageIndex        = 0;
 #ifdef __ANDROID__
@@ -2924,6 +2891,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelin
         vkDestroyRenderPass(deviceData->device, compatibleRenderPass, nullptr);
 
     auto toReturn = new RenderPipelineHandle();
+    toReturn->owner = deviceData;
     toReturn->device              = deviceData->device;
     toReturn->pipeline            = pipeline;
     toReturn->pipelineLayout      = pipelineLayout;
@@ -2992,6 +2960,7 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(const ComputePipe
 
     deviceData->pipelineCache.changed();
     auto toReturn = new ComputePipelineHandle();
+    toReturn->owner = deviceData;
     toReturn->device             = deviceData->device;
     toReturn->pipeline           = pipeline;
     toReturn->pipelineLayout     = pipelineLayout;
@@ -3173,6 +3142,7 @@ std::shared_ptr<Sampler> Device::createSampler(const SamplerDescriptor &descript
     }
 
     auto toReturn = new SamplerHandle();
+    toReturn->owner = deviceData;
     toReturn->device = deviceData->device;
     toReturn->sampler = sampler;
 
@@ -3198,6 +3168,7 @@ std::shared_ptr<QuerySet> Device::createQuerySet(const QuerySetDescriptor &descr
     }
 
     auto toReturn = new QuerySetHandle();
+    toReturn->owner = deviceData;
     toReturn->device = deviceData->device;
     toReturn->queryPool = queryPool;
 
@@ -3323,11 +3294,52 @@ std::shared_ptr<PipelineLayout> Device::createPipelineLayout(const PipelineLayou
     }
 
     auto toReturn = new PipelineLayoutHandle();
+    toReturn->owner = deviceData;
     toReturn->device = deviceData->device;
     toReturn->layout = pipelineLayout;
 
     deviceData->pipelineLayoutCount++;
     return std::shared_ptr<PipelineLayout>(new PipelineLayout(toReturn));
+}
+
+static VkDescriptorSet allocateSet(VkDevice device, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
+    VkDescriptorSetAllocateInfo info{};
+    info.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    info.descriptorPool     = pool;
+    info.descriptorSetCount = 1;
+    info.pSetLayouts        = &layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    return vkAllocateDescriptorSets(device, &info, &set) == VK_SUCCESS ? set : VK_NULL_HANDLE;
+}
+
+VkDescriptorSet DeviceData::allocatePersistentSet(VkDescriptorSetLayout layout, VkDescriptorPool& pool) {
+    std::lock_guard<std::mutex> lock(persistentDescriptorMutex);
+    // The newest first: the others are mostly full.
+    for (auto it = persistentDescriptorPools.rbegin(); it != persistentDescriptorPools.rend(); ++it) {
+        pool = *it;
+        if (VkDescriptorSet set = allocateSet(device, pool, layout)) return set;
+    }
+    // Every kind a layout may have: a set needs its descriptors of the pool,
+    // or the allocation fails (Adreno allocates anyway).
+    constexpr uint32_t kSets = 512, kTextures = 4096;
+    const VkDescriptorPoolSize sizes[] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              kTextures },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,                    kTextures },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             kSets * 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             kSets * 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              kSets },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     kSets },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSets },
+    };
+    VkDescriptorPoolCreateInfo info{};
+    info.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    info.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    info.maxSets       = kSets;
+    info.poolSizeCount = rayTracingEnabled ? 7 : 6;
+    info.pPoolSizes    = sizes;
+    if (vkCreateDescriptorPool(device, &info, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    persistentDescriptorPools.push_back(pool);
+    return allocateSet(device, pool, layout);
 }
 
 std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &descriptor,
@@ -3338,7 +3350,7 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
 
     // persistent=true → never-reset pool; the BindGroup destructor frees the
     // set individually when its shared_ptr is dropped (see BindGroupHandle's
-    // ownerDevice/ownerPool and BindGroup::~BindGroup()).
+    // ownerPool and BindGroup::~BindGroup()).
     // persistent=false → this thread's current slot (see Lane), reclaimed
     // wholesale when the slot comes round again.
     const std::shared_ptr<Lane> lane = persistent ? nullptr : deviceData->laneForBindGroup();
@@ -3346,22 +3358,17 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
         deviceData->laneOfThisThread();
         return createBindGroup(descriptor, persistent);
     }
-    std::unique_lock<std::mutex> poolLock(persistent ? deviceData->persistentDescriptorMutex : lane->mutex);
-    VkDescriptorPool pool = persistent ? deviceData->persistentDescriptorPool
-                                       : lane->slots[lane->current].descriptors;
-    if (pool == VK_NULL_HANDLE) return nullptr;
-
-    VkDescriptorSetAllocateInfo allocInfo{};
-    allocInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocInfo.descriptorPool     = pool;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts        = &layoutHandle->layout;
-
-    VkDescriptorSet descriptorSet;
-    if (vkAllocateDescriptorSets(deviceData->device, &allocInfo, &descriptorSet) != VK_SUCCESS) {
-        return nullptr;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet  descriptorSet = VK_NULL_HANDLE;
+    if (persistent) {
+        descriptorSet = deviceData->allocatePersistentSet(layoutHandle->layout, pool);
+    } else {
+        std::lock_guard<std::mutex> lock(lane->mutex);
+        pool = lane->slots[lane->current].descriptors;
+        if (pool == VK_NULL_HANDLE) return nullptr;
+        descriptorSet = allocateSet(deviceData->device, pool, layoutHandle->layout);
     }
-    poolLock.unlock();
+    if (descriptorSet == VK_NULL_HANDLE) return nullptr;
 
     std::vector<VkWriteDescriptorSet>  writes;
     std::vector<VkDescriptorBufferInfo> bufferInfos(descriptor.entries.size());
@@ -3465,9 +3472,8 @@ std::shared_ptr<BindGroup> Device::createBindGroup(const BindGroupDescriptor &de
     toReturn->descriptorSet = descriptorSet;
     toReturn->storageTextures = std::move(storageTextures);
     if (persistent) {
-        toReturn->ownerDevice = deviceData->device;
-        toReturn->ownerPool   = pool;
-        toReturn->ownerMutex  = &deviceData->persistentDescriptorMutex;
+        toReturn->owner     = deviceData;
+        toReturn->ownerPool = pool;
     }
     deviceData->bindGroupCount++;
     return std::shared_ptr<BindGroup>(new BindGroup(toReturn));
@@ -4494,6 +4500,7 @@ Device::createBottomLevelAccelerationStructure(
     VkDeviceAddress deviceAddr     = pfnGetAccelerationStructureDeviceAddressKHR(d->device, &addrInfo);
 
     auto *handle                    = new AccelerationStructureHandle();
+    handle->owner                 = d;
     handle->device                  = d->device;
     handle->accelerationStructure   = as;
     handle->buffer                  = buf;
@@ -4577,6 +4584,7 @@ Device::createTopLevelAccelerationStructure(
     VkDeviceAddress deviceAddr     = pfnGetAccelerationStructureDeviceAddressKHR(d->device, &addrInfo);
 
     auto *handle                  = new AccelerationStructureHandle();
+    handle->owner                 = d;
     handle->device                = d->device;
     handle->accelerationStructure = as;
     handle->buffer                = buf;
@@ -4628,6 +4636,7 @@ Device::createCompactedAccelerationStructure(std::shared_ptr<AccelerationStructu
     addrInfo.accelerationStructure = as;
 
     auto *handle                  = new AccelerationStructureHandle();
+    handle->owner                 = d;
     handle->device                = d->device;
     handle->accelerationStructure = as;
     handle->buffer                = buf;
@@ -4816,6 +4825,7 @@ Device::createRayTracingPipeline(const RayTracingPipelineDescriptor &descriptor)
     VkDeviceAddress sbtAddr = getBufferDeviceAddr(d->device, sbtBuffer);
 
     auto *h = new RayTracingPipelineHandle();
+    h->owner          = d;
     h->device         = d->device;
     h->pipeline       = pipeline;
     h->pipelineLayout = pipelineLayout;

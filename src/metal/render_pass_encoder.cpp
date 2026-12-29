@@ -133,7 +133,7 @@ void RenderPassEncoder::endOcclusionQuery() {
     enc->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, 0);
 }
 
-void RenderPassEncoder::setIndexBuffer(std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setIndexBuffer(const std::shared_ptr<Buffer>& buffer,
                                        IndexFormat indexFormat,
                                        uint64_t offset, int64_t size) {
     auto *data        = static_cast<MetalRenderEncoderData *>(native);
@@ -151,7 +151,7 @@ void RenderPassEncoder::setPushConstants(ShaderStage, uint32_t, uint32_t, const 
     // regardless). See this method's doc comment in render_pass_encoder.hpp.
 }
 
-void RenderPassEncoder::setPipeline(std::shared_ptr<RenderPipeline> pipeline) {
+void RenderPassEncoder::setPipeline(const std::shared_ptr<RenderPipeline>& pipeline) {
     auto *data   = static_cast<MetalRenderEncoderData *>(native);
     auto *enc    = data->encoder;
     auto *handle = static_cast<MetalRenderPipelineData *>(pipeline->native);
@@ -199,7 +199,7 @@ void RenderPassEncoder::setStencilReference(uint32_t reference) {
     static_cast<MetalRenderEncoderData *>(native)->encoder->setStencilReferenceValue(reference);
 }
 
-void RenderPassEncoder::setVertexBuffer(uint32_t slot, std::shared_ptr<Buffer> buffer,
+void RenderPassEncoder::setVertexBuffer(uint32_t slot, const std::shared_ptr<Buffer>& buffer,
                                         uint64_t offset, int64_t size) {
     auto *enc = static_cast<MetalRenderEncoderData *>(native)->encoder;
     auto *bufHandle = static_cast<MetalBufferHandle *>(buffer->native);
@@ -218,7 +218,7 @@ void RenderPassEncoder::setViewport(float x, float y, float width, float height,
     static_cast<MetalRenderEncoderData *>(native)->encoder->setViewport(vp);
 }
 
-void RenderPassEncoder::setBindGroup(uint32_t index, std::shared_ptr<BindGroup> bindGroup,
+void RenderPassEncoder::setBindGroup(uint32_t index, const std::shared_ptr<BindGroup>& bindGroup,
                                      const std::vector<uint32_t> &dynamicOffsets,
                                      uint64_t dynamicOffsetsStart,
                                      uint64_t dynamicOffsetsLength) {

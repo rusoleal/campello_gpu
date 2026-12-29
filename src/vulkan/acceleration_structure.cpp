@@ -1,3 +1,4 @@
+#include "common.hpp"
 #include <vulkan/vulkan.h>
 #include <campello_gpu/acceleration_structure.hpp>
 #include "acceleration_structure_handle.hpp"
@@ -12,14 +13,16 @@ AccelerationStructure::AccelerationStructure(void *data) : native(data) {}
 AccelerationStructure::~AccelerationStructure() {
     if (!native) return;
     auto *h = (AccelerationStructureHandle *)native;
-    if (pfnDestroyAccelerationStructureKHR && h->accelerationStructure != VK_NULL_HANDLE)
-        pfnDestroyAccelerationStructureKHR(h->device, h->accelerationStructure, nullptr);
-    if (h->compactedSizeQuery != VK_NULL_HANDLE)
-        vkDestroyQueryPool(h->device, h->compactedSizeQuery, nullptr);
-    if (h->memory != VK_NULL_HANDLE)
-        vkFreeMemory(h->device, h->memory, nullptr);
-    if (h->buffer != VK_NULL_HANDLE)
-        vkDestroyBuffer(h->device, h->buffer, nullptr);
+    if (auto *owner = h->owner.get()) {
+        owner->dropLater([device = h->device, as = h->accelerationStructure, query = h->compactedSizeQuery,
+                          memory = h->memory, buffer = h->buffer] {
+            if (pfnDestroyAccelerationStructureKHR && as != VK_NULL_HANDLE)
+                pfnDestroyAccelerationStructureKHR(device, as, nullptr);
+            if (query != VK_NULL_HANDLE) vkDestroyQueryPool(device, query, nullptr);
+            if (buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, buffer, nullptr);
+            if (memory != VK_NULL_HANDLE) vkFreeMemory(device, memory, nullptr);
+        });
+    }
     delete h;
 }
 

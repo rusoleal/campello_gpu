@@ -1,10 +1,13 @@
 #pragma once
 
+#include "../common/device_owner.hpp"
 #include <vulkan/vulkan.h>
 
 namespace systems::leal::campello_gpu {
+    struct DeviceData;
 
     struct AccelerationStructureHandle {
+        detail::DeviceOwner<DeviceData> owner;
         VkDevice                   device                = VK_NULL_HANDLE;
         VkAccelerationStructureKHR accelerationStructure = VK_NULL_HANDLE;
         VkBuffer                   buffer                = VK_NULL_HANDLE;

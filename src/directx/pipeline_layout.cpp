@@ -8,6 +8,6 @@ PipelineLayout::PipelineLayout(void* pd) : native(pd) {}
 PipelineLayout::~PipelineLayout() {
     if (!native) return;
     auto* h = static_cast<PipelineLayoutHandle*>(native);
-    if (h->rootSignature) h->rootSignature->Release();
+    releaseLater(h->owner, h->rootSignature);
     delete h;
 }

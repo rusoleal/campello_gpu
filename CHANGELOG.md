@@ -4,6 +4,15 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+### Changed
+- **Vulkan: binding costs less.** A render pass skips vertex and index buffers that are already bound, and gives the driver neighbouring vertex slots in one call, when a draw needs them.
+- `RenderPassEncoder::setVertexBuffer()`, `setIndexBuffer()`, `setBindGroup()` and `setPipeline()` take their `shared_ptr` by reference: no reference counting per call. Code that calls them compiles as it is; rebuild it.
+
+### Fixed
+- **Dropping any object while the GPU uses it is safe on Vulkan and Direct3D 12**, as documented for 1.0.0. It was so for buffers, textures, views and fences; pipelines, samplers, query sets, persistent bind groups and acceleration structures were destroyed at once. An application needs no `waitForIdle()` before it replaces or destroys them.
+- Vulkan: any number of persistent bind groups. `createBindGroup(..., persistent = true)` returned `nullptr` after 512 (or fewer, with many textures each) on drivers that keep to the descriptor pool's size.
+- Vulkan: the same objects may be dropped after their `Device`.
+
 ## [1.0.0] - 2026-12-29
 
 Every function is either blocking or non-blocking, the same on every backend, and says so in its comment. The README has the table ("Blocking and non-blocking calls"). Some calls had to change for that, hence the major version.

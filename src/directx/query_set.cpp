@@ -8,7 +8,7 @@ QuerySet::QuerySet(void* pd) : native(pd) {}
 QuerySet::~QuerySet() {
     if (!native) return;
     auto* h = static_cast<QuerySetHandle*>(native);
-    if (h->queryHeap)    h->queryHeap->Release();
-    if (h->resultBuffer) h->resultBuffer->Release();
+    releaseLater(h->owner, h->queryHeap);
+    releaseLater(h->owner, h->resultBuffer);
     delete h;
 }

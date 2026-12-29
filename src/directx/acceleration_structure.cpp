@@ -10,11 +10,11 @@ AccelerationStructure::AccelerationStructure(void* data) : native(data) {}
 AccelerationStructure::~AccelerationStructure() {
     if (!native) return;
     auto* h = static_cast<AccelerationStructureHandle*>(native);
-    if (h->resource) h->resource->Release();
-    if (h->postbuildInfo) h->postbuildInfo->Release();
+    releaseLater(h->owner, h->resource);
+    releaseLater(h->owner, h->postbuildInfo);
     if (h->postbuildReadback) {
         if (h->postbuildMapped) h->postbuildReadback->Unmap(0, nullptr);
-        h->postbuildReadback->Release();
+        releaseLater(h->owner, h->postbuildReadback);
     }
     delete h;
 }

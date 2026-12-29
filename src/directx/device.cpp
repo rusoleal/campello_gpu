@@ -534,6 +534,7 @@ Device::~Device() {
     // may hold the last reference to a Surface, whose destructor waits on it.
     d->inFlight.clear();
     // The GPU is idle: every resource still waiting for it (deferRelease()).
+    d->alive.reset();
     d->collectReleases(/*everything=*/true);
     d->releaseUploads();
 
@@ -1566,6 +1567,7 @@ std::shared_ptr<RenderPipeline> Device::createRenderPipeline(
     }
 
     auto* h           = new RenderPipelineHandle();
+    h->owner = d;
     h->pso            = pso;
     h->rootSignature  = rootSig;
     if (descriptor.layout && descriptor.layout->native)
@@ -1650,6 +1652,7 @@ std::shared_ptr<ComputePipeline> Device::createComputePipeline(
     }
 
     auto* h          = new ComputePipelineHandle();
+    h->owner = d;
     h->pso           = pso;
     h->rootSignature = rootSig;
     if (descriptor.layout && descriptor.layout->native)
@@ -1940,6 +1943,7 @@ std::shared_ptr<PipelineLayout> Device::createPipelineLayout(
     if (!rs) return nullptr;
 
     auto* h         = new PipelineLayoutHandle();
+    h->owner = d;
     h->rootSignature = rs;
     h->rootHash      = rootHash;
     h->groupParams   = std::move(groupParams);
@@ -2032,6 +2036,7 @@ std::shared_ptr<QuerySet> Device::createQuerySet(const QuerySetDescriptor& descr
                                   nullptr, IID_PPV_ARGS(&resultBuf));
 
     auto* h          = new QuerySetHandle();
+    h->owner = d;
     h->queryHeap     = queryHeap;
     h->resultBuffer  = resultBuf;
     h->device        = dev;
@@ -2517,6 +2522,7 @@ std::shared_ptr<AccelerationStructure> Device::createBottomLevelAccelerationStru
     }
 
     auto* h               = new AccelerationStructureHandle();
+    h->owner = d;
     h->resource           = resource;
     h->device             = d->device;
     h->gpuVA              = resource->GetGPUVirtualAddress();
@@ -2568,6 +2574,7 @@ std::shared_ptr<AccelerationStructure> Device::createTopLevelAccelerationStructu
     }
 
     auto* h               = new AccelerationStructureHandle();
+    h->owner = d;
     h->resource           = resource;
     h->device             = d->device;
     h->gpuVA              = resource->GetGPUVirtualAddress();
@@ -2593,6 +2600,7 @@ std::shared_ptr<AccelerationStructure> Device::createCompactedAccelerationStruct
                                                       D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
     if (!resource) return nullptr;
     auto* h              = new AccelerationStructureHandle();
+    h->owner = d;
     h->resource          = resource;
     h->device            = d->device;
     h->gpuVA             = resource->GetGPUVirtualAddress();
@@ -2778,6 +2786,7 @@ std::shared_ptr<RayTracingPipeline> Device::createRayTracingPipeline(
     }
 
     auto* h           = new RayTracingPipelineHandle();
+    h->owner = d;
     if (descriptor.layout && descriptor.layout->native)
         h->groupParams = static_cast<PipelineLayoutHandle*>(descriptor.layout->native)->groupParams;
     h->stateObject    = stateObject;

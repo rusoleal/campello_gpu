@@ -185,21 +185,21 @@ void Transfers::endRecording(uint64_t id) {
     // Not only once nobody records: with several threads that may never be.
     while (!droppedWhileRecording.empty() &&
            (recordings.empty() || droppedWhileRecording.front().first < *recordings.begin())) {
-        dropped.push_back({submitted, droppedWhileRecording.front().second});
+        dropped.push_back({submitted, std::move(droppedWhileRecording.front().second)});
         droppedWhileRecording.pop_front();
     }
 }
 
-void Transfers::drop(const Dropped& d) {
+void Transfers::drop(Dropped d) {
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (!recordings.empty()) {
-            droppedWhileRecording.push_back({lastRecording, d});
+            droppedWhileRecording.push_back({lastRecording, std::move(d)});
             return;
         }
         if (completed < submitted) poll();
         if (completed < submitted) {
-            dropped.push_back({submitted, d});
+            dropped.push_back({submitted, std::move(d)});
             return;
         }
     }
@@ -213,7 +213,7 @@ void Transfers::collect() {
         std::lock_guard<std::mutex> lock(mutex);
         poll();
         while (!dropped.empty() && dropped.front().first <= completed) {
-            done.push_back(dropped.front().second);
+            done.push_back(std::move(dropped.front().second));
             dropped.pop_front();
         }
         VkDeviceSize idleBytes = 0;
@@ -251,6 +251,7 @@ void Transfers::destroyBlock(StagingBlock& b) {
 }
 
 void Transfers::destroy(const Dropped& d) {
+    if (d.other) d.other();
     if (d.framebuffer) vkDestroyFramebuffer(device, d.framebuffer, nullptr);
     if (d.view)   vkDestroyImageView(device, d.view, nullptr);
     if (d.image)  vkDestroyImage(device, d.image, nullptr);
