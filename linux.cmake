@@ -46,6 +46,8 @@ add_library(${PROJECT_NAME} ${CAMPELLO_GPU_LIBRARY_TYPE}
     src/common/wait_diagnostics.cpp
     src/vulkan/fence.cpp
     src/vulkan/transfers.cpp
+    src/vulkan/lane.cpp
+    src/vulkan/pipeline_cache.cpp
 )
 
 target_link_libraries(${PROJECT_NAME} Vulkan::Vulkan)

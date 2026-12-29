@@ -30,6 +30,8 @@ typedef HANDLE HMONITOR;
 #include <cstdint>
 #include "../common/event_queue.hpp"
 #include "../common/wait_scope.hpp"
+#include "../common/frame_lock.hpp"
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -180,35 +182,23 @@ struct DeviceData {
     // FrameLatency). False if it would have to wait and `mayWait` is false.
     FrameLatency frameLatency;
 
-    // Submits-in-flight ring (see beginFrameRing()). A slot is a command
-    // encoder, not a displayed frame: an app that submits its own compute
-    // work before the window's frame uses several slots per frame, so with
-    // as few slots as swapchain buffers each encoder waited for the GPU to
-    // finish the previous frame's work. Callers keep frames from queuing up
-    // with Surface::waitForNextFrame().
-    static constexpr UINT      kFramesInFlight = 8;
-    // Which ring slot the frame CURRENTLY being recorded belongs to. Atomic
-    // because freeSrvSlots()/freeRtvExtraSlots() (called from BindGroup/
-    // Texture destructors, which can run on a background thread — see
-    // srvMutex's doc comment below) read it to decide which generation's
-    // pending-free list to push into, concurrently with beginFrameRing()
-    // advancing it on the main/raster thread. A slightly-stale read is
-    // still safe here (see beginFrameRing()'s doc comment) — this just
-    // needs to avoid a torn/undefined-behavior read, not a perfectly
-    // up-to-date one.
-    std::atomic<UINT>          currentFrameGen{0};
-    // The device-global fenceValue that ring slot i's PREVIOUS occupant
-    // frame was signaled with in Device::submit() — 0 means that slot has
-    // never been used yet (nothing to wait for).
-    UINT64                     genFenceValue[kFramesInFlight] = {};
-    // Keeps each generation's CommandBuffer (and therefore its D3D12
-    // command list/allocator/staging resources — see CommandBuffer's
-    // destructor) alive until beginFrameRing() confirms the GPU has
-    // finished with it, kFramesInFlight submits later. Releasing a
-    // CommandBuffer while the GPU may still be executing from it is
-    // undefined behavior; this is what prevents that now that submit()
-    // no longer blocks until the GPU is idle.
-    std::shared_ptr<CommandBuffer> genCommandBuffer[kFramesInFlight];
+    // Submits the GPU may be busy with at a time, over all threads: with that
+    // many, createCommandEncoder() waits for the oldest. A submit is a command
+    // buffer, not a displayed frame: an app that submits its own compute work
+    // before the window's frame uses several per frame, so with as few as
+    // swapchain buffers each encoder waited for the GPU to finish the
+    // previous frame's work. Callers keep frames from queuing up with
+    // Surface::waitForNextFrame().
+    static constexpr size_t kMaxInFlight = 8;
+    // The submitted command buffers, oldest first, with their fenceValue.
+    // Kept until the GPU is done with them (releasing a command list or its
+    // allocator earlier is undefined behavior), and then taken apart by
+    // createCommandEncoder(), which uses their lists again. Under submitMutex.
+    std::deque<std::pair<UINT64, std::shared_ptr<CommandBuffer>>> inFlight;
+
+    // Only for a device with a window of its own (swapChain): see FrameLock.
+    detail::FrameLock frameLock;
+    static constexpr uint64_t kFrameLockTimeoutNs = 3'000'000'000ull;
 
     // Persistent shader-visible CBV/SRV/UAV heap (textures, buffers)
     ID3D12DescriptorHeap*   srvHeap           = nullptr;
@@ -225,7 +215,7 @@ struct DeviceData {
     // write only, so reading it (in this case a copy source) is invalid."
     ID3D12DescriptorHeap*   srvStagingHeap    = nullptr;
     UINT                    srvStagingDescSize = 0;
-    UINT                    srvStagingOffset  = 0;
+    std::atomic<UINT>       srvStagingOffset{0};
 
     // Shader-visible sampler heap. NOT where Sampler objects live anymore —
     // see samplerStagingHeap's doc comment — this heap only ever holds
@@ -267,7 +257,7 @@ struct DeviceData {
     // D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) has not been initialized."
     ID3D12DescriptorHeap*   samplerStagingHeap      = nullptr;
     UINT                    samplerStagingDescSize  = 0;
-    UINT                    samplerStagingOffset    = 0;
+    std::atomic<UINT>       samplerStagingOffset{0};
 
     // CPU-only RTV heap for user render targets (non-swapchain). See
     // kRtvExtraHeapCapacity's doc comment — allocRtvExtraIndex() bounds-checks
@@ -296,34 +286,12 @@ struct DeviceData {
     // submit() in _DEBUG builds; see drainDebugMessages() in device.cpp.
     ID3D12InfoQueue*        infoQueue         = nullptr;
 
-    // srvHeap slot reclamation. Every BindGroup::~BindGroup() used to leak
-    // its slot(s) forever (srvOffset only ever incremented) — fine for
-    // long-lived bind groups, fatal for anything that creates them
-    // per-frame for genuinely-new resources that can't be identity-cached
-    // (e.g. a widget that recreates its source texture every frame, or an
-    // offscreen capture whose size changes every frame so pooling by size
-    // never converges). BindGroup::~BindGroup() pushes its slots onto
-    // srvPendingFreeSlots (NOT srvFreeSlots directly — the command list
-    // that referenced them may not have executed yet, since GPU descriptor
-    // tables are read by the GPU at *execution* time, not at recording
-    // time, so reusing a slot too early could corrupt a still-executing
-    // draw call).
-    //
-    // Generation-partitioned (one pending vector per frame-in-flight ring
-    // slot, indexed by currentFrameGen at push time) rather than a single
-    // shared pending list: with beginFrameRing() giving the CPU a frame of
-    // slack to record ahead of the GPU (see device.cpp's
-    // createCommandEncoder()/Device::submit()), a resource can drop its
-    // last reference while the IMMEDIATELY PRECEDING frame's GPU work —
-    // not yet confirmed done, that's the whole point of the overlap — may
-    // still be reading that exact slot. A single shared pending list
-    // drained on a fixed "wait for the frame from kFramesInFlight submits
-    // ago" schedule would let that freed slot be reused while the
-    // preceding frame is still executing. Partitioning by generation and
-    // draining ONLY that generation's list once ITS OWN fence is confirmed
-    // signaled (in beginFrameRing()) closes that hole — see
-    // beginFrameRing()'s doc comment for the full reasoning, checked
-    // against a concrete frame-number trace.
+    // srvHeap slot reclamation. A dropped BindGroup's slots go to deferSlots(),
+    // not to srvFreeSlots directly: the GPU reads descriptor tables when it
+    // executes a command list, not when it's recorded, so a slot reused too
+    // early would corrupt a draw that is recorded, submitted or running.
+    // They're free again on the same terms as a dropped resource (see
+    // PendingRelease). The same for the sampler, RTV and DSV heaps.
     //
     // Guarded by srvMutex: campello_widgets' image loading pipeline runs a
     // background thread pool (ImageLoader) whose tasks own shared_ptr<Texture>/
@@ -347,7 +315,6 @@ struct DeviceData {
     // so createBindGroup() used to bypass reuse for those entirely, which
     // would exhaust srvHeap after enough frames.
     std::set<UINT>          srvFreeSlots;
-    std::array<std::vector<UINT>, kFramesInFlight> srvPendingFreeSlots;
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpuAt(UINT idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -418,26 +385,8 @@ struct DeviceData {
         return base;
     }
 
-    // Thread-safe — see srvMutex's doc comment above. Attributes the free to
-    // whichever generation is "current" right now (see currentFrameGen's
-    // doc comment for why a slightly-stale read here is still safe).
-    void freeSrvSlots(const std::vector<UINT>& indices) {
-        if (indices.empty()) return;
-        std::lock_guard<std::mutex> lock(srvMutex);
-        auto& pending = srvPendingFreeSlots[currentFrameGen.load()];
-        pending.insert(pending.end(), indices.begin(), indices.end());
-    }
-
-    // Thread-safe — see srvMutex's doc comment above. Called from
-    // beginFrameRing() once generation `gen`'s own fence is confirmed
-    // signaled — NOT once per submit() the way it used to be.
-    void recycleSrvSlots(UINT gen) {
-        std::lock_guard<std::mutex> lock(srvMutex);
-        auto& pending = srvPendingFreeSlots[gen];
-        if (pending.empty()) return;
-        for (UINT idx : pending) srvFreeSlots.insert(idx);
-        pending.clear();
-    }
+    // Thread-safe. Usable again once the GPU can't read them: deferSlots().
+    void freeSrvSlots(const std::vector<UINT>& indices) { deferSlots(SlotHeap::srv, indices); }
 
     // Allocate one SRV slot; returns the CPU handle for it.
     D3D12_CPU_DESCRIPTOR_HANDLE allocSrvCpu() {
@@ -447,8 +396,7 @@ struct DeviceData {
     // srvStagingHeap's doc comment above.
     D3D12_CPU_DESCRIPTOR_HANDLE allocSrvStagingCpu() {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvStagingHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += srvStagingOffset * srvStagingDescSize;
-        ++srvStagingOffset;
+        h.ptr += srvStagingOffset.fetch_add(1) * srvStagingDescSize;
         return h;
     }
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpuAt(UINT idx) const {
@@ -476,8 +424,7 @@ struct DeviceData {
     // and long-lived in practice, unlike per-BindGroup allocations below).
     D3D12_CPU_DESCRIPTOR_HANDLE allocSamplerStagingCpu() {
         D3D12_CPU_DESCRIPTOR_HANDLE h = samplerStagingHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += samplerStagingOffset * samplerStagingDescSize;
-        ++samplerStagingOffset;
+        h.ptr += samplerStagingOffset.fetch_add(1) * samplerStagingDescSize;
         return h;
     }
 
@@ -505,7 +452,6 @@ struct DeviceData {
 
     std::mutex        samplerMutex;
     std::set<UINT>    samplerFreeSlots;
-    std::array<std::vector<UINT>, kFramesInFlight> samplerPendingFreeSlots;
 
     // Allocates `count` CONTIGUOUS shader-visible sampler heap slots for one
     // BindGroup's sampler entries — mirrors allocSrvIndexRange() exactly;
@@ -555,31 +501,11 @@ struct DeviceData {
         return base;
     }
 
-    // Thread-safe — mirrors freeSrvSlots(). See srvPendingFreeSlots' doc
-    // comment for why this can't recycle immediately.
-    void freeSamplerSlots(const std::vector<UINT>& indices) {
-        if (indices.empty()) return;
-        std::lock_guard<std::mutex> lock(samplerMutex);
-        auto& pending = samplerPendingFreeSlots[currentFrameGen.load()];
-        pending.insert(pending.end(), indices.begin(), indices.end());
-    }
-
-    // Thread-safe — mirrors recycleSrvSlots(gen). Called from
-    // beginFrameRing() once generation `gen`'s own fence is confirmed
-    // signaled.
-    void recycleSamplerSlots(UINT gen) {
-        std::lock_guard<std::mutex> lock(samplerMutex);
-        auto& pending = samplerPendingFreeSlots[gen];
-        if (pending.empty()) return;
-        for (UINT idx : pending) samplerFreeSlots.insert(idx);
-        pending.clear();
-    }
+    // Thread-safe. Usable again once the GPU can't read them: deferSlots().
+    void freeSamplerSlots(const std::vector<UINT>& indices) { deferSlots(SlotHeap::sampler, indices); }
 
     // rtvExtraHeap slot reclamation — same rationale and lifecycle as
-    // srvFreeSlots/srvPendingFreeSlots above, including the generation
-    // partitioning (see that doc comment for the full explanation of why a
-    // single shared pending list isn't safe once beginFrameRing() gives the
-    // CPU a frame of slack ahead of the GPU). Before this, allocRtvExtraIndex()
+    // srvFreeSlots above. Before this, allocRtvExtraIndex()
     // only ever incremented rtvExtraOffset — fatal for rtvExtraHeap's mere 64
     // slots given campello_widgets' D3DDrawBackend::OffscreenTexturePool
     // creates a new render-target Texture (permanently consuming one slot
@@ -590,7 +516,6 @@ struct DeviceData {
     // OffscreenTexturePool::acquire() -> Renderer::applyClipShape().
     std::mutex        rtvExtraMutex;
     std::vector<UINT> rtvExtraFreeSlots;
-    std::array<std::vector<UINT>, kFramesInFlight> rtvExtraPendingFreeSlots;
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvExtraCpuAt(UINT idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = rtvExtraHeap->GetCPUDescriptorHandleForHeapStart();
@@ -606,8 +531,7 @@ struct DeviceData {
     // failing cleanly (confirmed via a full minidump: D3D12SDKLayers!
     // ReportCorruption from inside Device::createTexture()'s
     // CreateRenderTargetView call). Recycling only makes a freed slot
-    // reusable once beginFrameRing() confirms its generation's fence has
-    // signaled (kFramesInFlight submits later), so a single frame that
+    // reusable once the GPU is done with it, so a single frame that
     // creates more than kRtvExtraHeapCapacity distinct new render-target
     // textures before ever submitting can still exhaust this — this check
     // turns that into a clean allocation failure instead of silent memory
@@ -623,30 +547,8 @@ struct DeviceData {
         return rtvExtraOffset++;
     }
 
-    // Thread-safe — mirrors freeSrvSlots(). Texture::~Texture() can run on
-    // an ImageLoader worker thread (see srvMutex's doc comment above for
-    // why), so this needs the same protection even though today's offscreen
-    // render targets are only ever created/destroyed on the main thread —
-    // future-proofing against that changing is cheap and matches the
-    // existing SRV pattern exactly. Attributes the free to whichever
-    // generation is "current" right now — see currentFrameGen's doc comment.
-    void freeRtvExtraSlots(const std::vector<UINT>& indices) {
-        if (indices.empty()) return;
-        std::lock_guard<std::mutex> lock(rtvExtraMutex);
-        auto& pending = rtvExtraPendingFreeSlots[currentFrameGen.load()];
-        pending.insert(pending.end(), indices.begin(), indices.end());
-    }
-
-    // Thread-safe — mirrors recycleSrvSlots(gen). Called from
-    // beginFrameRing() once generation `gen`'s own fence is confirmed
-    // signaled.
-    void recycleRtvExtraSlots(UINT gen) {
-        std::lock_guard<std::mutex> lock(rtvExtraMutex);
-        auto& pending = rtvExtraPendingFreeSlots[gen];
-        if (pending.empty()) return;
-        rtvExtraFreeSlots.insert(rtvExtraFreeSlots.end(), pending.begin(), pending.end());
-        pending.clear();
-    }
+    // Thread-safe. Usable again once the GPU can't read them: deferSlots().
+    void freeRtvExtraSlots(const std::vector<UINT>& indices) { deferSlots(SlotHeap::rtvExtra, indices); }
 
     // Convenience wrapper for transient, single-command-list-recording RTV
     // use (e.g. CommandEncoder::generateMipmaps()'s per-mip-level RTV) where
@@ -659,9 +561,7 @@ struct DeviceData {
         return rtvExtraCpuAt(allocRtvExtraIndex());
     }
 
-    // dsvHeap slot reclamation — mirrors rtvExtraFreeSlots/
-    // rtvExtraPendingFreeSlots exactly (same generation-partitioned
-    // deferred-free rationale; see that block's doc comment). Before this,
+    // dsvHeap slot reclamation — mirrors rtvExtraFreeSlots. Before this,
     // allocDsv() only ever incremented dsvOffset against a 32-slot heap —
     // fatal for any caller that recreates its depth buffer often, e.g.
     // campello_renderer's Renderer::resize() creates a brand-new depth
@@ -678,7 +578,6 @@ struct DeviceData {
     // why it never showed up as a normal AppCrash/WER report.
     std::mutex        dsvMutex;
     std::vector<UINT> dsvFreeSlots;
-    std::array<std::vector<UINT>, kFramesInFlight> dsvPendingFreeSlots;
 
     D3D12_CPU_DESCRIPTOR_HANDLE dsvCpuAt(UINT idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -702,26 +601,12 @@ struct DeviceData {
         return dsvOffset++;
     }
 
-    // Thread-safe — mirrors freeRtvExtraSlots(). Attributes the free to
-    // whichever generation is "current" right now — see currentFrameGen's
-    // doc comment.
-    void freeDsvSlots(const std::vector<UINT>& indices) {
-        if (indices.empty()) return;
-        std::lock_guard<std::mutex> lock(dsvMutex);
-        auto& pending = dsvPendingFreeSlots[currentFrameGen.load()];
-        pending.insert(pending.end(), indices.begin(), indices.end());
-    }
+    // Thread-safe. Usable again once the GPU can't read them: deferSlots().
+    void freeDsvSlots(const std::vector<UINT>& indices) { deferSlots(SlotHeap::dsv, indices); }
 
-    // Thread-safe — mirrors recycleRtvExtraSlots(gen). Called from
-    // beginFrameRing() once generation `gen`'s own fence is confirmed
-    // signaled.
-    void recycleDsvSlots(UINT gen) {
-        std::lock_guard<std::mutex> lock(dsvMutex);
-        auto& pending = dsvPendingFreeSlots[gen];
-        if (pending.empty()) return;
-        dsvFreeSlots.insert(dsvFreeSlots.end(), pending.begin(), pending.end());
-        pending.clear();
-    }
+    // Guards what recording creates on first use: the command signatures and
+    // the mipmap generation resources below.
+    std::mutex              firstUseMutex;
 
     // Cached command signatures for indirect draw/dispatch (created on first use).
     ID3D12CommandSignature* drawCmdSig        = nullptr;
@@ -785,6 +670,7 @@ struct DeviceData {
     std::atomic<MemoryPressureLevel> lastPressureLevel{MemoryPressureLevel::Normal};
 
     void ensureDrawCommandSignature() {
+        std::lock_guard<std::mutex> lock(firstUseMutex);
         if (drawCmdSig) return;
         D3D12_INDIRECT_ARGUMENT_DESC arg = {};
         arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
@@ -796,6 +682,7 @@ struct DeviceData {
     }
 
     void ensureDrawIndexedCommandSignature() {
+        std::lock_guard<std::mutex> lock(firstUseMutex);
         if (drawIndexedCmdSig) return;
         D3D12_INDIRECT_ARGUMENT_DESC arg = {};
         arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
@@ -807,6 +694,7 @@ struct DeviceData {
     }
 
     void ensureDispatchCommandSignature() {
+        std::lock_guard<std::mutex> lock(firstUseMutex);
         if (dispatchCmdSig) return;
         D3D12_INDIRECT_ARGUMENT_DESC arg = {};
         arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
@@ -824,8 +712,26 @@ struct DeviceData {
     // Results waiting for Device::processEvents().
     detail::EventQueue events;
 
-    // Command encoders not submitted (or dropped) yet.
-    std::atomic<int> recordings{0};
+    // Command encoders not submitted (or dropped) yet, by id. Several threads
+    // record at the same time, so the next submit may be another one's. Under
+    // submitMutex.
+    std::set<uint64_t> recordings;
+    uint64_t           lastRecording = 0;
+
+    uint64_t beginRecording() {
+        std::lock_guard<std::mutex> lock(submitMutex);
+        recordings.insert(++lastRecording);
+        return lastRecording;
+    }
+    /// An encoder or command buffer dropped without a submit. 0: none.
+    void giveUpRecording(uint64_t id) {
+        if (id == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(submitMutex);
+            recordings.erase(id);
+        }
+        if (swapChain) frameLock.release();
+    }
 
     bool isDone(UINT64 value) const { return !fence || fence->GetCompletedValue() >= value; }
     bool isTransferDone(UINT64 value) const { return !uploadFence || uploadFence->GetCompletedValue() >= value; }
@@ -865,10 +771,11 @@ struct DeviceData {
     // ID3D12Resource at once, which the debug layer reports as CORRUPTION
     // ("referenced by GPU operations in-flight") and raises as an exception
     // when no debugger is attached. Metal and Vulkan keep such resources
-    // alive until the GPU is done. Here the object waits until the fence
-    // reaches the next submit's value (which covers commands recorded but
-    // not yet submitted), checked on every submit (beginFrameRing()) and
-    // in waitForGpu(); when nothing is being recorded, the last submit's.
+    // alive until the GPU is done. Here the object waits until every command
+    // buffer that was being recorded when it was dropped has been submitted
+    // (or given up), and then until the fence reaches the last submit's
+    // value; when nothing was being recorded, only the latter. Checked for
+    // every new encoder, in processEvents() and in waitForGpu().
     // Uploads have a fence of their own, which it must reach too. Thread-safe: destructors can run on any thread.
     //
     // Small buffers created with their contents (createBuffer(size, usage,
@@ -881,11 +788,15 @@ struct DeviceData {
         void*           mapped   = nullptr;  // upload heap; null = default heap (storage)
         UINT64          capacity = 0;        // its size, a bufferCapacity(); 0 = not kept
     };
+    enum class SlotHeap { srv, sampler, rtvExtra, dsv };
     struct PendingRelease {
+        uint64_t   recording = 0;            // the last one begun by then; 0: none was going on
         UINT64     fence    = 0;
         UINT64     transfer = 0;
         IUnknown*  object = nullptr;
         FreeBuffer buffer;                   // buffer.capacity != 0: kept instead of released
+        SlotHeap          heap = SlotHeap::srv;
+        std::vector<UINT> slots;             // descriptors, instead of an object
     };
     static constexpr UINT64 kMaxFreeBufferBytes = 32ull << 20;
     std::mutex                   releaseMutex;
@@ -922,16 +833,54 @@ struct DeviceData {
         PendingRelease release;
         release.object = object;
         release.buffer = buffer;
+        defer(std::move(release));
+    }
+
+    void deferSlots(SlotHeap heap, const std::vector<UINT>& slots) {
+        if (slots.empty()) return;
+        PendingRelease release;
+        release.heap  = heap;
+        release.slots = slots;
+        defer(std::move(release));
+    }
+
+    void defer(PendingRelease release) {
         {
             std::lock_guard<std::mutex> lock(submitMutex);
-            release.fence = fenceValue + (recordings > 0 ? 1 : 0);
+            release.recording = recordings.empty() ? 0 : lastRecording;
+            release.fence     = fenceValue;
         }
         {
             std::lock_guard<std::mutex> lock(uploadMutex);
             release.transfer = uploadFenceValue;
         }
         std::lock_guard<std::mutex> lock(releaseMutex);
-        pendingReleases.push_back(release);
+        pendingReleases.push_back(std::move(release));
+    }
+
+    void reuseSlots(SlotHeap heap, const std::vector<UINT>& slots) {
+        switch (heap) {
+            case SlotHeap::srv: {
+                std::lock_guard<std::mutex> lock(srvMutex);
+                srvFreeSlots.insert(slots.begin(), slots.end());
+                break;
+            }
+            case SlotHeap::sampler: {
+                std::lock_guard<std::mutex> lock(samplerMutex);
+                samplerFreeSlots.insert(slots.begin(), slots.end());
+                break;
+            }
+            case SlotHeap::rtvExtra: {
+                std::lock_guard<std::mutex> lock(rtvExtraMutex);
+                rtvExtraFreeSlots.insert(rtvExtraFreeSlots.end(), slots.begin(), slots.end());
+                break;
+            }
+            case SlotHeap::dsv: {
+                std::lock_guard<std::mutex> lock(dsvMutex);
+                dsvFreeSlots.insert(dsvFreeSlots.end(), slots.begin(), slots.end());
+                break;
+            }
+        }
     }
 
     // Releases (or keeps, see above) the deferred objects the GPU is done
@@ -939,13 +888,31 @@ struct DeviceData {
     // destruction, once the GPU is idle.
     void collectReleases(bool everything = false) {
         std::vector<IUnknown*> ready;
+        uint64_t oldestRecording;
+        UINT64   lastSubmit;
+        {
+            std::lock_guard<std::mutex> lock(submitMutex);
+            // None now: one begun after this, and what is dropped during it,
+            // isn't over for this call.
+            oldestRecording = recordings.empty() ? lastRecording + 1 : *recordings.begin();
+            lastSubmit      = fenceValue;
+        }
         {
             std::lock_guard<std::mutex> lock(releaseMutex);
             const UINT64 done = everything || !fence ? UINT64_MAX : fence->GetCompletedValue();
             const UINT64 transfersDone = everything || !uploadFence ? UINT64_MAX : uploadFence->GetCompletedValue();
             auto keep = pendingReleases.begin();
             for (auto& entry : pendingReleases) {
-                if (entry.fence > done || entry.transfer > transfersDone) { *keep++ = entry; continue; }
+                if (entry.recording != 0 && entry.recording < oldestRecording) {
+                    entry.recording = 0;
+                    entry.fence     = lastSubmit;
+                }
+                if (!everything && (entry.recording != 0 || entry.fence > done || entry.transfer > transfersDone)) {
+                    if (&*keep != &entry) *keep = std::move(entry);
+                    ++keep;
+                    continue;
+                }
+                if (!entry.slots.empty()) { reuseSlots(entry.heap, entry.slots); continue; }
                 if (entry.buffer.capacity != 0 && !everything &&
                     freeBufferBytes + entry.buffer.capacity <= kMaxFreeBufferBytes) {
                     freeBuffers.push_back(entry.buffer);
@@ -1130,87 +1097,13 @@ struct DeviceData {
     }
 
     // Blocks the CPU until the device-global fence reaches `value`, one that
-    // Device::submit() signaled. 0 is the "never submitted" sentinel (see
-    // genFenceValue's doc comment). `function`: see WaitScope.
+    // Device::submit() signaled. 0: never submitted. `function`: see WaitScope.
     void waitForFenceValue(UINT64 value, const char* function) {
         if (value == 0 || isDone(value)) return;
         detail::WaitScope wait(function);
         fence->SetEventOnCompletion(value, nullptr);  // null event: returns once it's signaled
     }
 
-    // Called once per frame, at the very start of Device::createCommandEncoder(),
-    // before any GPU work for the new frame is recorded. Rotates the
-    // frame-in-flight ring.
-    //
-    // Design: Device::submit() used to call waitForGpu() (block until the
-    // ENTIRE GPU queue drains) after every single frame. Combined with a
-    // vsync-gated Present(1,0), this fully serialized the CPU and GPU —
-    // the CPU could never start recording frame N+1 until frame N had
-    // completely finished executing AND presented, so any normal per-frame
-    // GPU execution-time variance (routine on integrated GPUs) had no slack
-    // to absorb and directly caused a missed vblank, stalling the whole
-    // pipeline for a full extra ~16.6ms. Confirmed via campello_widgets'
-    // own raster sub-phase timing: CPU-side command encoding stayed ~3ms
-    // across both "good" (~9-13ms total) and "bad" (~35-85ms total) frames
-    // for the *same* recorded work — the entire swing was inside submit().
-    //
-    // Fix: give the CPU kFramesInFlight-1 submits of slack. Instead of waiting for
-    // "everything" after every submit, wait only for the SPECIFIC frame that
-    // last occupied the ring slot we're about to reuse — normally already
-    // long finished by the time we get back around to it.
-    //
-    // Correctness (this is the part that's easy to get subtly wrong — see
-    // srvPendingFreeSlots' doc comment for the full argument): a naive
-    // version of this that keeps a single shared pending-free list drained
-    // on this same "wait for kFramesInFlight-ago" schedule is NOT safe. A
-    // resource can drop its last reference (e.g. BindGroup/Texture
-    // destructors running on an ImageLoader worker thread) while the
-    // IMMEDIATELY PRECEDING frame's GPU work — one ring rotation ago, not
-    // yet confirmed done — may still be reading that exact descriptor slot.
-    // The fix is generation-partitioned pending lists: a free is attributed
-    // to whichever generation is "current" at the moment it happens, and
-    // that generation's own list is only ever drained here, once THAT
-    // generation's own fence is confirmed signaled. Traced through with
-    // concrete frame numbers (ring slots alternating 0,1,0,1... as frames
-    // 0,1,2,3... are recorded) to confirm every free is held for at least
-    // one full ring rotation before its slot can be reused, regardless of
-    // which generation it was attributed to.
-    //
-    // Returns the ring slot (`nextGen`) that is now current, i.e. the one
-    // Device::createCommandEncoder() should build this frame's encoder
-    // for. Deliberately does NOT reset genCommandBuffer[nextGen] itself —
-    // unlike this method, Device::createCommandEncoder() has friend access
-    // to CommandBuffer::native, and reclaims that retiring CommandBuffer's
-    // D3D12 command allocator/list/query-heap/readback-buffer for reuse
-    // (Reset() instead of Create()) before releasing it. The fence wait
-    // above is what makes that reuse safe: ID3D12CommandAllocator::Reset()
-    // requires the GPU to be confirmed done with every command list
-    // recorded from it, which is exactly what this wait just established.
-    //
-    // kInvalidGen if it would have to wait and `mayWait` is false.
-    static constexpr UINT kInvalidGen = UINT_MAX;
-    UINT beginFrameRing(bool mayWait) {
-        UINT nextGen = (currentFrameGen.load() + 1) % kFramesInFlight;
-        if (!mayWait && !isDone(genFenceValue[nextGen])) return kInvalidGen;
-        waitForFenceValue(genFenceValue[nextGen], "Device::createCommandEncoder");
-        // Every generation the GPU is done with gives its slots back, not
-        // just the one reused now, so a longer ring doesn't hold more of the
-        // (2048-entry) sampler heap than the GPU really needs. Except the
-        // current one and the one before it, which an encoder still being
-        // recorded may use (an encoder opened while another one is).
-        const UINT64 done = fence ? fence->GetCompletedValue() : 0;
-        for (UINT gen = 0; gen < kFramesInFlight; ++gen) {
-            const UINT age = (nextGen + kFramesInFlight - gen) % kFramesInFlight;  // 0 = the slot reused now
-            if (age != 0 && (age <= 2 || genFenceValue[gen] > done)) continue;
-            recycleSrvSlots(gen);
-            recycleRtvExtraSlots(gen);
-            recycleSamplerSlots(gen);
-            recycleDsvSlots(gen);
-        }
-        collectReleases();
-        currentFrameGen.store(nextGen);
-        return nextGen;
-    }
 };
 
 // -----------------------------------------------------------------------
@@ -1404,9 +1297,9 @@ struct BindGroupHandle {
     D3D12_GPU_DESCRIPTOR_HANDLE samplerHandle = {};
 
     // srvHeap slot indices this bind group's non-sampler entries consumed
-    // (CBV/SRV/AS) — freed (deferred, via srvPendingFreeSlots) in
-    // BindGroup::~BindGroup(). See DeviceData::srvPendingFreeSlots' doc
-    // comment in common.hpp for why this can't be immediate.
+    // (CBV/SRV/AS) — freed (deferred, DeviceData::deferSlots()) in
+    // BindGroup::~BindGroup(). See DeviceData::srvFreeSlots' doc
+    // comment for why this can't be immediate.
     std::vector<UINT> srvSlotIndices;
     // samplerHeap slot indices this bind group's sampler entries consumed —
     // see allocSamplerIndexRange()'s doc comment. Freed the same way as
@@ -1501,7 +1394,7 @@ struct CommandEncoderHandle {
     // transitions them back to PRESENT (see TextureHandle::isSurfaceImage).
     std::vector<TextureHandle*> surfaceImages;
     std::vector<std::shared_ptr<std::atomic<UINT64>>> copiedInto;  // BufferHandle::lastCopy
-    bool                       recording = true;  // counted in DeviceData::recordings
+    uint64_t                   recording = 0;  // DeviceData::beginRecording()
     
     // GPU timestamp query resources
     ID3D12QueryHeap*           timestampQueryHeap = nullptr;
@@ -1577,11 +1470,11 @@ struct CommandBufferHandle {
     std::vector<ID3D12Resource*> stagingResources; // upload-heap buffers kept alive until GPU completes
     // Surfaces to Present() right after this command list executes
     // (Surface::schedulePresent()). Holding the SurfaceData keeps its
-    // swapchain alive until the frame ring retires this command buffer, so a
+    // swapchain alive until the GPU is done with this command buffer, so a
     // window closed between schedulePresent() and the GPU finishing is safe.
     std::vector<std::shared_ptr<SurfaceData>> surfacePresents;
     std::vector<std::shared_ptr<std::atomic<UINT64>>> copiedInto;
-    bool                       recording = false;
+    uint64_t                   recording = 0;          // 0 once submitted
     UINT64                     serial = 0;             // DeviceData::fenceValue of its submit
     std::shared_ptr<TimingResult> timing = std::make_shared<TimingResult>();
     
@@ -1620,10 +1513,8 @@ struct CommandBufferHandle {
  * Present().
  *
  * Threading: one thread drives a surface. `mutex` guards it against the
- * submitting thread and destruction. Recording on the DX12 backend is not
- * thread-safe across threads (one frame ring per device), so callers must
- * encode one window at a time (campello_widgets' Windows runner does all of
- * it on the UI thread).
+ * submitting thread and destruction. Several threads may each drive a surface
+ * of their own at the same time.
  */
 struct SurfaceData {
     static constexpr UINT kBufferCount = 2;

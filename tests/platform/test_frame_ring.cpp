@@ -4,9 +4,8 @@
 // (Device::createDefaultDevice(nullptr)) so no window surface/swapchain is
 // involved -- the frame-ring, descriptor pools, and fences are all created
 // unconditionally in Device::createDevice() regardless of whether a real
-// surface was provided, so they're fully exercisable this way. See
-// DeviceData::beginFrameRing() and DeviceData::descriptorPools' doc
-// comments in src/vulkan/common.hpp for the design these tests exercise.
+// surface was provided, so they're fully exercisable this way. See the doc
+// comments in src/vulkan/common.hpp and src/vulkan/lane.hpp for the design these tests exercise.
 //
 // Only Vulkan has resource pools sized/recycled specifically around this
 // ring; on other backends these tests still run (same public API) but
@@ -15,7 +14,9 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 #include <campello_gpu/device.hpp>
@@ -25,6 +26,8 @@
 #include <campello_gpu/fence.hpp>
 #include <campello_gpu/validation_diagnostics.hpp>
 #include <campello_gpu/texture.hpp>
+#include <campello_gpu/texture_view.hpp>
+#include <campello_gpu/render_pass_encoder.hpp>
 #include <campello_gpu/bind_group.hpp>
 #include <campello_gpu/bind_group_layout.hpp>
 #include <campello_gpu/descriptors/bind_group_descriptor.hpp>
@@ -392,3 +395,119 @@ TEST(FrameRing, ConcurrentTextureUploadDuringFrameSubmissionDoesNotCrash) {
     uploader.join();
     EXPECT_FALSE(uploadFailed.load());
 }
+
+#if !defined(__EMSCRIPTEN__)  // single-threaded there
+
+// A thread that records (a game drawing its world) doesn't hold up another
+// one (a UI drawing its window), nor makes it skip a frame.
+TEST(FrameRing, ThreadsRecordAtTheSameTime) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    auto buffer = device->createBuffer(1024, BufferUsage::storage);
+    ASSERT_NE(buffer, nullptr);
+    auto recording = device->createCommandEncoder();
+    ASSERT_NE(recording, nullptr);
+    recording->clearBuffer(buffer, 0, 1024);
+
+    int made = 0;
+    std::chrono::steady_clock::duration took{};
+    std::thread([&] {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2; ++i) {  // fewer than can be with the GPU at once
+            auto mine = device->createBuffer(64, BufferUsage::storage);
+            auto encoder = device->tryCreateCommandEncoder();
+            if (!encoder) continue;
+            encoder->clearBuffer(mine, 0, 64);
+            device->submit(encoder->finish());
+            ++made;
+        }
+        took = std::chrono::steady_clock::now() - start;
+    }).join();
+    EXPECT_EQ(made, 2);
+    EXPECT_LT(took, std::chrono::seconds(1));
+
+    device->submit(recording->finish());
+    device->waitForIdle();
+}
+
+// Several threads, each drawing into textures of its own, reading them back,
+// and dropping everything while the others record.
+TEST(FrameRing, ThreadsDrawTheirOwnTextures) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    const uint64_t errorsBefore = validationErrorCount();
+    constexpr int      kThreads = 3, kFrames = 60;
+    constexpr uint32_t kSize = 64;
+    std::atomic<int> noTexture{0}, noEncoder{0}, noPass{0}, noDownload{0}, wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int f = 0; f < kFrames; ++f) {
+                auto texture = device->createTexture(
+                    TextureType::tt2d, PixelFormat::rgba8unorm, kSize, kSize, 1, 1, 1,
+                    static_cast<TextureUsage>(int(TextureUsage::renderTarget) | int(TextureUsage::copySrc)));
+                auto encoder = device->createCommandEncoder();
+                if (!texture) { ++noTexture; continue; }
+                if (!encoder) { ++noEncoder; continue; }
+                const int value = (t * 80 + f) % 256;
+                BeginRenderPassDescriptor pass{};
+                ColorAttachment color{};
+                color.view    = texture->createView(PixelFormat::rgba8unorm, 1);
+                color.loadOp  = LoadOp::clear;
+                color.storeOp = StoreOp::store;
+                color.clearValue[0] = value / 255.f;
+                color.clearValue[3] = 1.f;
+                pass.colorAttachments = {color};
+                auto renderPass = encoder->beginRenderPass(pass);
+                if (!renderPass) { ++noPass; continue; }
+                renderPass->end();
+                device->submit(encoder->finish());
+                if (f % 10 != 9) continue;  // dropped while the GPU may still draw it
+                std::vector<uint8_t> pixels(kSize * kSize * 4);
+                if (!texture->download(0, 0, pixels.data(), pixels.size())) { ++noDownload; continue; }
+                for (size_t i = 0; i < pixels.size(); i += 4)
+                    if (std::abs(int(pixels[i]) - value) > 1) { ++wrong; break; }
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    device->waitForIdle();
+    EXPECT_EQ(noTexture, 0);
+    EXPECT_EQ(noEncoder, 0);
+    EXPECT_EQ(noPass, 0);
+    EXPECT_EQ(noDownload, 0);
+    EXPECT_EQ(wrong, 0);
+    EXPECT_EQ(validationErrorCount(), errorsBefore);
+}
+
+// Bind groups for a thread that never records, before and after others do.
+TEST(FrameRing, BindGroupsOnAThreadThatDoesNotRecord) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    BindGroupLayoutDescriptor layoutDesc{};
+    layoutDesc.entries = {{0, ShaderStage::compute, EntryObjectType::buffer, {{false, 0, EntryObjectBufferType::storage}}}};
+    auto layout = device->createBindGroupLayout(layoutDesc);
+    auto buffer = device->createBuffer(256, BufferUsage::storage);
+    ASSERT_NE(layout, nullptr);
+    ASSERT_NE(buffer, nullptr);
+    std::atomic<int> failed{0};
+    auto make = [&](bool persistent) {
+        BindGroupDescriptor desc{};
+        desc.layout  = layout;
+        desc.entries = {{0, BufferBinding{buffer, 0, 256}}};
+        if (!device->createBindGroup(desc, persistent)) ++failed;
+    };
+    make(false);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 2; ++t)
+        threads.emplace_back([&] { for (int i = 0; i < 300; ++i) make(i % 2 == 0); });
+    for (int i = 0; i < 40; ++i) {
+        auto encoder = device->createCommandEncoder();
+        ASSERT_NE(encoder, nullptr);
+        make(false);
+        device->submit(encoder->finish());
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(failed, 0);
+}
+#endif

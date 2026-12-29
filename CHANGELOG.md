@@ -4,7 +4,7 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-28
+## [1.0.0] - 2026-12-29
 
 Every function is either blocking or non-blocking, the same on every backend, and says so in its comment. The README has the table ("Blocking and non-blocking calls"). Some calls had to change for that, hence the major version.
 
@@ -16,18 +16,29 @@ Every function is either blocking or non-blocking, the same on every backend, an
 - Direct3D 12: the wait for the display is in `Surface::acquireNextTexture()` (`createCommandEncoder()` for a device that owns its window). It was in `submit()`, inside `Present()`.
 - Vulkan: a device's own swapchain is rebuilt after a resize in `createCommandEncoder()`, not in `submit()`.
 - WebGPU: `mapRead` and `mapWrite` buffers are ordinary ones that are never mapped themselves, so a submit may use one while a download of it is under way.
+- **Vulkan on Android: a `Surface` shows its frames in order** (FIFO, 4 images) instead of only the newest (MAILBOX, 3 images). MAILBOX dropped one of two frames that finished within a refresh, so movement jumped: in a city game on a Galaxy Tab S7 FE 16% of the frames moved the camera by a wrong step, now 8%, at the same frame rate. Desktop Linux keeps MAILBOX.
 
 ### Added
 - **`Device::processEvents()`**, see above. Destroying the `Device` calls the callbacks still waiting with a failure.
 - **`Device::tryCreateCommandEncoder()`**: `nullptr` where `createCommandEncoder()` would wait.
 - **`campello_gpu/wait_diagnostics.hpp`**: `setSlowWaitReport()` reports waits longer than a limit, with the function's name (on in debug builds of the library: 2 ms, to the log); `blockingWaitCount()` counts a thread's waits, for tests.
+- **Vulkan: threads record at the same time.** Each thread that makes command encoders has its own frames in flight, command memory and descriptor memory. Before, one thread recorded at a time per device: a UI waited for the game's thread, and the other way round. A device that owns its window (`createDefaultDevice(window)`) still takes turns.
+- **Direct3D 12: threads record at the same time** too, with the same exception. Objects and descriptors dropped while several threads record are released once all of those recordings are done with.
+- **Vulkan: `Device::setPipelineCacheDirectory()`** keeps render, compute and ray tracing pipelines between runs, in one file per GPU and driver. It was ignored. The same game starts in 2.5 s instead of 4.2 on the Galaxy Tab.
+- **Vulkan on Android: `Surface::setNextPresentTime()`**, with `VK_GOOGLE_display_timing`. It was ignored.
 - **HarmonyOS (build support, not yet run on a device).** The Vulkan backend builds with the OpenHarmony SDK (`ohos.cmake`, API 20): surfaces from an `OHNativeWindow*` through `VK_OHOS_surface`, for both `createDefaultDevice()` and `createSurface()`, and logging to hilog. `OH_NativeBuffer` import isn't implemented: `supportsExternalImage()` returns false. CI compiles it, with the tests, for `arm64-v8a` and `x86_64`.
 - **`examples/harmonyos`**: a triangle app that also shows the driver's Vulkan version and extensions. A CI workflow builds it into an unsigned HAP.
 
 ### Fixed
 - **Vulkan: `Texture::upload()` and `Buffer::upload()` don't wait for the GPU.** They submitted their copy and waited for it, and so for everything queued before it. A UI that uploads a changed label every frame did that while holding the frame lock, so a thread drawing something else couldn't start its next frame. In a city game with 7,000 houses on a Galaxy Tab S7 FE, the whole town went from 28 to 58 fps and the streets from 32 to 49 with textures alone.
 - **Vulkan: buffers, textures and views dropped while the GPU uses them are destroyed once it's done.** A buffer dropped right after its submit was freed under it (`Readback.ShortLivedFilledBuffersKeepTheirOwnContents` failed on Adreno).
+- **Vulkan: frames are presented on a queue of their own** where the GPU has a second one. Presenting takes 2 to 3 ms on Adreno 642L, and every upload and submit of the other threads waited for it. What uploads and dropped objects need to remember has its own lock too, not the queue's.
+- **Vulkan: fences, command buffers and timers are used again** instead of created and destroyed for every submit, and a submit with a `Fence` is one submission, not two. Starting a frame takes about 40% less processor time on Adreno.
+- Vulkan: `Fence::wait()` returns, and `didFail()` is true, after a submit the driver refused; it waited for ever.
+- Vulkan: persistent bind groups may be made and dropped on several threads at once.
+- `Device::copyAHardwareBufferToTexture()` is documented as blocking, as it always was.
 - **Vulkan: textures have no staging buffer of their own**: uploads share blocks of memory that are used again. Less memory, and far fewer allocations (drivers allow about 4,096).
+- Metal: `Texture::createView()` of a whole texture in its own format makes no new Metal object.
 - Metal: private textures are uploaded without waiting. A thread that submits faster than the GPU works waits in `createCommandEncoder()` at 64 unfinished submits.
 - Direct3D 12: uploads don't wait at 128 MB in flight. A fence or a buffer dropped before its submit is done is kept until then. Several threads may wait at the same time.
 - WebGPU: uploads that aren't whole words are patched on the GPU; they read the buffer back first, and waited. Pipelines that are still compiling are waited for in `createCommandEncoder()`, not in `setPipeline()`.

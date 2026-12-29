@@ -724,26 +724,6 @@ TEST(Surface, TwoRasterThreadsDriveTwoWindowsConcurrently) {
     EXPECT_EQ(winB.latestCentrePixel(), kBlue);
 }
 
-TEST(Surface, RecordingIsSerializedAcrossThreads) {
-    auto device = makeDevice();
-    if (!device) GTEST_SKIP() << "no GPU device";
-    auto encoderA = device->createCommandEncoder();
-    ASSERT_NE(encoderA, nullptr);
-
-    std::atomic<bool> aSubmitted{false};
-    std::atomic<bool> bGotEncoderBeforeASubmitted{false};
-    std::thread b([&] {
-        auto encoderB = device->createCommandEncoder();  // must wait for A
-        if (encoderB && !aSubmitted.load()) bGotEncoderBeforeASubmitted = true;
-        if (encoderB) device->submit(encoderB->finish());
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    aSubmitted = true;
-    device->submit(encoderA->finish());
-    b.join();
-    EXPECT_FALSE(bGotEncoderBeforeASubmitted.load());
-}
-
 TEST(Surface, AbandonedEncoderReleasesRecordingSlot) {
     auto device = makeDevice();
     if (!device) GTEST_SKIP() << "no GPU device";

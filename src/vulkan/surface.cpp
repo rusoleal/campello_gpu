@@ -24,6 +24,27 @@ using namespace systems::leal::campello_gpu;
 
 PixelFormat nativeToPixelFormat(VkFormat format);  // device.cpp
 
+// How frames are queued for the display.
+//
+// Android: in order (FIFO), with room for one more. MAILBOX shows only the
+// newest finished frame, so of two that finish within one refresh the first
+// is thrown away: its movement is skipped, and the refresh that had no frame
+// ready before showed the last one twice. In a game on a Galaxy Tab S7 FE
+// (CampelloCity, 50-60 frames/s) 16% of the frames moved the camera by a
+// wrong step with MAILBOX, 10% with FIFO and 3 images, 8% with FIFO and 4;
+// the frame rate was the same. Frames start with the display's refresh there,
+// so the queue doesn't grow.
+//
+// Elsewhere MAILBOX, where there is one: an application that draws as fast as
+// it can isn't held back to the display's rate.
+#ifdef __ANDROID__
+static constexpr VkPresentModeKHR kSurfacePresentMode = VK_PRESENT_MODE_FIFO_KHR;
+static constexpr uint32_t         kSurfaceImages      = 4;
+#else
+static constexpr VkPresentModeKHR kSurfacePresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+static constexpr uint32_t         kSurfaceImages      = 3;  // see recreateSwapchain()
+#endif
+
 // Surface::native points at a heap-allocated shared_ptr<SurfaceData>: command
 // buffers that carry a present (CommandBufferHandle::surfacePresents) share
 // ownership, so a window closing between schedulePresent() and submit() can't
@@ -139,8 +160,8 @@ bool buildSwapchainImpl(SurfaceData *s) {
     {
         // The wait first, without gpu_mutex, so other threads can submit.
         dd->transfers.waitForAll("Surface::acquireNextTexture");
-        std::lock_guard<std::mutex> lock(dd->gpu_mutex);
-        vkQueueWaitIdle(dd->graphicsQueue);
+        auto lock = dd->lockQueues();
+        dd->waitQueuesIdle();
     }
     s->acquired = false;
     s->acquiredView.reset();
@@ -191,8 +212,7 @@ bool buildSwapchainImpl(SurfaceData *s) {
     sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     sci.surface = s->surface;
     {
-        // Same image count as the legacy swapchain: see recreateSwapchain().
-        uint32_t count = std::max(caps.minImageCount, 3u);
+        uint32_t count = std::max(caps.minImageCount, kSurfaceImages);
         if (caps.maxImageCount > 0) count = std::min(count, caps.maxImageCount);
         sci.minImageCount = count;
     }
@@ -212,7 +232,7 @@ bool buildSwapchainImpl(SurfaceData *s) {
                       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
         if (caps.supportedCompositeAlpha & flag) { sci.compositeAlpha = flag; break; }
     }
-    sci.presentMode  = choosePresentMode(dd->physicalDevice, s->surface, VK_PRESENT_MODE_MAILBOX_KHR);
+    sci.presentMode  = choosePresentMode(dd->physicalDevice, s->surface, kSurfacePresentMode);
     const bool shared = s->frontBufferRequested && supportsSharedDemandRefresh(dd, s->surface);
     if (shared) {
         // One image, shared with the display, written only by the copy from
@@ -407,8 +427,8 @@ bool buildSwapchain(SurfaceData *s) {
 SurfaceData::~SurfaceData() {
     if (deviceData) {
         deviceData->transfers.waitForAll("Surface::~Surface");
-        std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
-        vkQueueWaitIdle(deviceData->graphicsQueue);
+        auto lock = deviceData->lockQueues();
+        deviceData->waitQueuesIdle();
     }
     acquiredView.reset();
     destroySwapchainObjects(this, /*destroySwapchain=*/true);
@@ -432,25 +452,19 @@ void systems::leal::campello_gpu::appendSurfaceSubmitSync(
         waits.push_back(p.surface->acquireSemaphores[p.slot]);
         waitStages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         // Front-buffered: the copy into the shared image signals it instead
-        // (completeSurfacePresents()).
+        // (finishSurfaceSubmits()).
         if (!p.surface->sharedPresent) signals.push_back(p.surface->renderFinished[p.image]);
         signals.push_back(p.surface->slotDone[p.slot]);
     }
 }
 
-void systems::leal::campello_gpu::completeSurfacePresents(
-        VkQueue queue, const std::vector<SurfacePresent> &presents, bool submitSucceeded) {
-    if (presents.empty()) return;
-    if (!submitSucceeded) {
-        // The acquire semaphores were signaled but never waited, and the
-        // images stay acquired: rebuild those swapchains from scratch.
-        for (const auto &p : presents) p.surface->needsRecreate = true;
-        return;
-    }
+void systems::leal::campello_gpu::surfaceSubmitFailed(const std::vector<SurfacePresent> &presents) {
+    // The acquire semaphores were signaled but never waited, and the
+    // images stay acquired: rebuild those swapchains from scratch.
+    for (const auto &p : presents) p.surface->needsRecreate = true;
+}
 
-    std::vector<VkSwapchainKHR> swapchains;
-    std::vector<uint32_t>       indices;
-    std::vector<VkSemaphore>    waits;
+void systems::leal::campello_gpu::finishSurfaceSubmits(VkQueue queue, const std::vector<SurfacePresent> &presents) {
     for (const auto &p : presents) {
         SurfaceData *s = p.surface.get();
         // Chained empty submission: signals this slot's fence once the real
@@ -478,6 +492,16 @@ void systems::leal::campello_gpu::completeSurfacePresents(
             vkQueueSubmit(queue, 1, &ci, VK_NULL_HANDLE);
             s->sharedTransitioned = true;
         }
+    }
+}
+
+void systems::leal::campello_gpu::presentSurfaces(VkQueue queue, const std::vector<SurfacePresent> &presents) {
+    if (presents.empty()) return;
+    std::vector<VkSwapchainKHR> swapchains;
+    std::vector<uint32_t>       indices;
+    std::vector<VkSemaphore>    waits;
+    for (const auto &p : presents) {
+        SurfaceData *s = p.surface.get();
         swapchains.push_back(s->swapchain);
         indices.push_back(p.image);
         waits.push_back(s->renderFinished[p.image]);
@@ -494,8 +518,8 @@ void systems::leal::campello_gpu::completeSurfacePresents(
     if (presents.front().surface->deviceData->pfnGetPastPresentationTiming) {
         bool any = false;
         for (const auto &p : presents) {
-            times.push_back(VkPresentTimeGOOGLE{p.presentId, 0});
-            any = any || p.presentId != 0;
+            times.push_back(VkPresentTimeGOOGLE{p.presentId, p.presentTime});
+            any = any || p.presentId != 0 || p.presentTime != 0;
         }
         if (any) {
             timesInfo.sType          = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
@@ -642,7 +666,8 @@ bool Surface::schedulePresent(const std::shared_ptr<CommandBuffer> &commandBuffe
 
     auto *cb = static_cast<CommandBufferHandle *>(commandBuffer->native);
     cb->surfacePresents.push_back(SurfacePresent{ref, ref->acquiredImage, ref->acquiredSlot,
-                                                 std::exchange(ref->nextPresentId, 0u)});
+                                                 std::exchange(ref->nextPresentId, 0u),
+                                                 std::exchange(ref->nextPresentTime, uint64_t(0))});
     ref->acquired = false;
     ref->acquiredView.reset();
     return true;
@@ -673,8 +698,12 @@ bool Surface::supportsPresentTiming() const noexcept {
     return surfaceRef(native)->deviceData->pfnGetPastPresentationTiming != nullptr;
 }
 
-// Presents at a time: Metal only for now (see surface.hpp).
-void Surface::setNextPresentTime(uint64_t) {}
+// With VK_GOOGLE_display_timing; ignored without (see presentSurfaces()).
+void Surface::setNextPresentTime(uint64_t steadyNs) {
+    SurfaceData *s = surfaceRef(native).get();
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->nextPresentTime = steadyNs;  // the display's clock on Android: CLOCK_MONOTONIC
+}
 
 void Surface::setNextPresentId(uint32_t id) {
     SurfaceData *s = surfaceRef(native).get();

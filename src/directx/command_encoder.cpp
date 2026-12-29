@@ -34,7 +34,7 @@ CommandEncoder::~CommandEncoder() {
     // Never finished: none of its barriers will execute, so the Surface back
     // buffers it began rendering into are still in PRESENT on the GPU.
     for (TextureHandle* th : h->surfaceImages) th->currentState = D3D12_RESOURCE_STATE_PRESENT;
-    if (h->recording) --h->deviceData->recordings;
+    h->deviceData->giveUpRecording(h->recording);
     // If finish() was not called the list is still open — close it.
     if (h->cmdList)   { h->cmdList->Close(); h->cmdList->Release(); }
     if (h->allocator) h->allocator->Release();
@@ -694,10 +694,10 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
     DXGI_FORMAT fmt = toDXGIFormat(tex->format);
     if (fmt == DXGI_FORMAT_UNKNOWN) return false;
 
-    if (!initMipmapGenResources(d)) return false;
-
     // Create PSO for this format if not cached
     ID3D12PipelineState* pso = nullptr;
+    std::unique_lock<std::mutex> firstUse(d->firstUseMutex);
+    if (!initMipmapGenResources(d)) return false;
     auto it = d->mipmapPSOs.find(fmt);
     if (it != d->mipmapPSOs.end()) {
         pso = it->second;
@@ -723,6 +723,7 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
         d->mipmapPSOs[fmt] = pso;
         d->renderPipelineCount++;
     }
+    firstUse.unlock();
 
     // Create a temporary linear sampler directly in the shader-visible
     // sampler heap (not routed through a Sampler/staging-heap round trip —
@@ -903,11 +904,8 @@ bool CommandEncoder::generateMipmaps(std::shared_ptr<Texture> texture) {
 
         // Deferred free is safe even though the GPU hasn't executed this
         // command list yet — freeSrvSlots()/freeRtvExtraSlots() only queue
-        // the slot into this generation's pending list; actual reuse is
-        // held back until beginFrameRing() confirms this generation's own
-        // fence has signaled, by which point the DrawInstanced() above has
-        // long finished reading these descriptors. Same pattern
-        // BindGroup::~BindGroup() already relies on.
+        // the slot until this recording was submitted and the GPU is done
+        // with it (DeviceData::deferSlots()), like BindGroup::~BindGroup().
         d->freeSrvSlots({ srvIdx });
         d->freeRtvExtraSlots({ rtvExtraIdx });
     }
@@ -980,7 +978,7 @@ std::shared_ptr<CommandBuffer> CommandEncoder::finish() {
     cbh->deviceData         = h->deviceData;
     cbh->copiedInto         = std::move(h->copiedInto);
     cbh->recording          = h->recording;
-    h->recording            = false;
+    h->recording            = 0;
     cbh->stagingResources   = std::move(h->stagingResources);
     
     // Transfer timing resources

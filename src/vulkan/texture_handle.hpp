@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vulkan/vulkan.h>
 #include <campello_gpu/buffer.hpp>
@@ -20,7 +21,9 @@ namespace systems::leal::campello_gpu {
         VkImage                image;
         VkDeviceMemory         imageMemory;
         VkImageView            defaultView; ///< Default view created at creation time (destroyed with texture).
-        VkImageLayout          currentLayout; ///< Tracked layout for barrier transitions.
+        /// Tracked layout for barrier transitions. Atomic: sampled by one
+        /// thread's recording while another's draws other textures or uploads.
+        std::atomic<VkImageLayout> currentLayout;
         uint32_t               width;
         uint32_t               height;
         uint32_t               depth;

@@ -4,6 +4,8 @@
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "recycler.hpp"
+#include "lane.hpp"
 
 namespace systems::leal::campello_gpu
 {
@@ -12,20 +14,22 @@ namespace systems::leal::campello_gpu
     struct CommandEncoderHandle
     {
         VkDevice                 device;
-        VkCommandPool            commandPool;
+        std::shared_ptr<Recycler::Commands> commands;  // owns commandBuffer; moved out by finish()
         VkCommandBuffer          commandBuffer;
         VkExtent2D               imageExtent;
         VkSwapchainKHR           swapchain;
         VkQueue                  graphicsQueue;
         VkSemaphore              imageAvailableSemaphore;
         VkSemaphore              renderFinishedSemaphore;
-        uint32_t                 frameGen = 0; ///< Frames-in-flight ring slot — see DeviceData::beginFrameRing().
+        std::shared_ptr<Lane>    lane;          ///< Its thread's; `slot` of it.
+        uint32_t                 slot = 0;
+        uint64_t                 recording = 0; ///< Transfers::beginRecording(); 0 once over or handed to the command buffer.
         std::vector<VkImage>     swapchainImages;
         std::vector<VkImageView> swapchainImageViews;
         uint32_t                 currentImageIndex;       ///< Set by beginRenderPass after acquire.
         bool                     swapchainImageAcquired = false; ///< True after the first acquire this frame.
         DeviceData*              deviceData = nullptr; ///< Back-pointer for updating shared state.
-        bool                     holdsFrameLock = false; ///< See DeviceData::acquireFrameLock(); moves to the CommandBuffer at finish().
+        bool                     holdsFrameLock = false; ///< See FrameLock; moves to the CommandBuffer at finish().
         // Staging resources (e.g. TLAS instance buffers) transferred to CommandBufferHandle in finish().
         std::vector<VkBuffer>       stagingBuffers;
         std::vector<VkDeviceMemory> stagingMemories;
@@ -42,8 +46,7 @@ namespace systems::leal::campello_gpu
         
         // GPU timing support
         VkPhysicalDevice         physicalDevice;
-        VkQueryPool              timestampQueryPool;
-        uint32_t                 timestampQueryIndex;
+        std::shared_ptr<Recycler::Timing> timing;  // null: not supported, or finished
         float                    timestampPeriod;
     };
 }

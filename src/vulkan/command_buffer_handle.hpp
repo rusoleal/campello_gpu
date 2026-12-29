@@ -4,32 +4,26 @@
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "recycler.hpp"
+#include "lane.hpp"
 #include "surface_handle.hpp"
 
 namespace systems::leal::campello_gpu {
 
     struct DeviceData;  // Forward declaration
 
-    /// The two timestamps around a command buffer. Shared with the results
-    /// still waiting for Device::processEvents().
-    struct TimingPool {
-        VkDevice    device;
-        VkQueryPool pool;
-        TimingPool(VkDevice d, VkQueryPool p) : device(d), pool(p) {}
-        TimingPool(const TimingPool&) = delete;
-        ~TimingPool() { vkDestroyQueryPool(device, pool, nullptr); }
-    };
-
     struct CommandBufferHandle {
         VkDevice        device;
-        VkCommandPool   commandPool;
-        DeviceData*     deviceData = nullptr;  // For gpu_mutex on vkFreeCommandBuffers
+        DeviceData*     deviceData = nullptr;
         bool            holdsFrameLock = false; ///< Released at submit, or on destruction if never submitted.
         VkCommandBuffer commandBuffer;
+        std::shared_ptr<Recycler::Commands> commands;  ///< Owns commandBuffer.
         VkQueue         graphicsQueue;
         VkSwapchainKHR  swapchain;
         uint32_t        currentImageIndex;
-        uint32_t        frameGen = 0; ///< Frames-in-flight ring slot — see DeviceData::beginFrameRing().
+        std::shared_ptr<Lane> lane;       ///< See CommandEncoderHandle.
+        uint32_t        slot = 0;
+        uint64_t        recording = 0;
         bool            hasSwapchain; ///< False if the pass did not render to the swapchain.
         /// Surface images to present after this buffer's submission
         /// (Surface::schedulePresent()); independent of hasSwapchain, which is the
@@ -55,9 +49,8 @@ namespace systems::leal::campello_gpu {
         /// Waited for by the submission: external images' acquire fences.
         std::vector<VkSemaphore> waitSemaphores;
         float timestampPeriod = 1.0f;  // Nanoseconds per tick
-        std::shared_ptr<TimingPool> timing;  // null without timing
-        uint32_t queryStartIndex = 0;
-        uint32_t queryEndIndex = 1;
+        /// Shared with the results still waiting for Device::processEvents().
+        std::shared_ptr<Recycler::Timing> timing;  // null without timing
     };
 
 }

@@ -50,7 +50,7 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     if (!staging) return false;
     memcpy(staging.data, data, length);
 
-    // gpu_mutex also covers handle->currentLayout, and uploadCommandPool:
+    // gpu_mutex also covers handle->currentLayout, and the queue:
     // uploads run on any thread (image loaders) while others submit.
     std::lock_guard<std::mutex> lock(d->gpu_mutex);
     const uint64_t serial = d->transfers.run([&](VkCommandBuffer cmd) {

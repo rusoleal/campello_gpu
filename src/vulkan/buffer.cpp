@@ -153,12 +153,7 @@ static PendingRead startRead(VulkanBufferHandle *handle, uint64_t offset, uint64
     PendingRead r;
     if (offset > handle->size || length > handle->size - offset) return r;
     if (handle->isHostVisible) {
-        if (handle->lastCopy) {
-            r.serial = *handle->lastCopy;
-        } else {
-            std::lock_guard<std::mutex> lock(d->gpu_mutex);
-            r.serial = d->transfers.lastSubmitted();
-        }
+        r.serial = handle->lastCopy ? uint64_t(*handle->lastCopy) : d->transfers.lastSubmitted();
         r.ok = true;
         return r;
     }

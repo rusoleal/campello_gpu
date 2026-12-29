@@ -58,8 +58,7 @@ namespace systems::leal::campello_gpu
      * so `createSurface()` returns `nullptr` for a window that already has one
      * (such as the swapchain of `createDefaultDevice(hwnd)`). The surface
      * follows the window's client size unless an explicit size was given. A
-     * minimised window acquires nothing. Recording is not thread-safe across
-     * threads on this backend: encode surfaces from one thread at a time.
+     * minimised window acquires nothing.
      *
      * WebGPU specifics: the swapchain size *is* the canvas drawing-buffer
      * size (`canvas.width`/`height`). `createSurface()` with a non-zero size
@@ -225,7 +224,8 @@ namespace systems::leal::campello_gpu
          *        0, the default, presents as soon as the GPU is done. For
          *        the next present only.
          *
-         * Metal only (`presentDrawable:atTime:`); ignored elsewhere for now.
+         * Metal (`presentDrawable:atTime:`) and Vulkan where
+         * `supportsPresentTiming()` (Android); ignored elsewhere for now.
          *
          * **Non-blocking.**
          */

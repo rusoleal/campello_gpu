@@ -8,13 +8,11 @@ CommandBuffer::CommandBuffer(void* pd) : native(pd) {}
 CommandBuffer::~CommandBuffer() {
     if (!native) return;
     auto* h = static_cast<CommandBufferHandle*>(native);
-    if (h->recording) --h->deviceData->recordings;  // never submitted
+    h->deviceData->giveUpRecording(h->recording);  // never submitted
     // Release upload-heap staging buffers created during command recording (e.g. TLAS instance data).
     // Device::submit() no longer blocks until the GPU is idle — this
-    // CommandBuffer is instead kept alive via DeviceData::genCommandBuffer[]
-    // until DeviceData::beginFrameRing() confirms its frame's fence has
-    // signaled (see that doc comment in common.hpp), which is what
-    // guarantees GPU work is complete by the time this destructor runs.
+    // CommandBuffer is instead kept in DeviceData::inFlight until the GPU is
+    // done with it, so that's complete by the time this destructor runs.
     for (auto* res : h->stagingResources)
         if (res) res->Release();
     if (h->cmdList)   h->cmdList->Release();

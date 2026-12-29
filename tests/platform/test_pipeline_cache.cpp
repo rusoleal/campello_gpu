@@ -1,7 +1,7 @@
-// Platform integration tests for compiled compute pipelines kept between runs
+// Platform integration tests for compiled pipelines kept between runs
 // (Device::setPipelineCacheDirectory): the driver's blob saved, loaded by a
 // fresh device, a refused one replaced, and none kept without a directory.
-// Direct3D 12 only; the shader is HLSL compiled here with FXC.
+// Direct3D 12 (HLSL compiled here with FXC) and Vulkan (SPIR-V).
 
 #include <gtest/gtest.h>
 #include <campello_gpu/device.hpp>
@@ -23,11 +23,16 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 #if defined(_WIN32)
 #include <d3dcompiler.h>
 #pragma comment(lib, "d3dcompiler.lib")
+#endif
+
+#if defined(_WIN32) || defined(__linux__)  // Android too
 
 using namespace systems::leal::campello_gpu;
 namespace fs = std::filesystem;
@@ -38,6 +43,7 @@ constexpr uint32_t kCount = 32;
 
 // outputs[i] = i * 3 + 7, one workgroup (of one invocation) per element.
 std::vector<uint8_t> computeShader() {
+#if defined(_WIN32)
     const char* hlsl =
         "RWStructuredBuffer<uint> outputs : register(u0);\n"
         "[numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) { outputs[g.x] = g.x * 3 + 7; }\n";
@@ -50,6 +56,35 @@ std::vector<uint8_t> computeShader() {
                              static_cast<const uint8_t*>(code->GetBufferPointer()) + code->GetBufferSize());
     code->Release();
     return out;
+#else
+    // glslc -O: layout(std430, binding = 0) buffer B { uint v[]; };
+    // void main() { v[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x * 3u + 7u; }
+    static const uint32_t spirv[] = {
+        0x07230203, 0x00010300, 0x000d000a, 0x0000001e, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+        0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+        0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000f, 0x00060010, 0x00000004,
+        0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000007, 0x00000006, 0x00000004,
+        0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000008, 0x00000002,
+        0x00040047, 0x0000000a, 0x00000022, 0x00000000, 0x00040047, 0x0000000a, 0x00000021, 0x00000000,
+        0x00040047, 0x0000000f, 0x0000000b, 0x0000001c, 0x00040047, 0x0000001d, 0x0000000b, 0x00000019,
+        0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020,
+        0x00000000, 0x0003001d, 0x00000007, 0x00000006, 0x0003001e, 0x00000008, 0x00000007, 0x00040020,
+        0x00000009, 0x0000000c, 0x00000008, 0x0004003b, 0x00000009, 0x0000000a, 0x0000000c, 0x00040015,
+        0x0000000b, 0x00000020, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x00040017,
+        0x0000000d, 0x00000006, 0x00000003, 0x00040020, 0x0000000e, 0x00000001, 0x0000000d, 0x0004003b,
+        0x0000000e, 0x0000000f, 0x00000001, 0x0004002b, 0x00000006, 0x00000010, 0x00000000, 0x00040020,
+        0x00000011, 0x00000001, 0x00000006, 0x0004002b, 0x00000006, 0x00000016, 0x00000003, 0x0004002b,
+        0x00000006, 0x00000018, 0x00000007, 0x00040020, 0x0000001a, 0x0000000c, 0x00000006, 0x0004002b,
+        0x00000006, 0x0000001c, 0x00000001, 0x0006002c, 0x0000000d, 0x0000001d, 0x0000001c, 0x0000001c,
+        0x0000001c, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
+        0x00050041, 0x00000011, 0x00000012, 0x0000000f, 0x00000010, 0x0004003d, 0x00000006, 0x00000013,
+        0x00000012, 0x00050084, 0x00000006, 0x00000017, 0x00000013, 0x00000016, 0x00050080, 0x00000006,
+        0x00000019, 0x00000017, 0x00000018, 0x00060041, 0x0000001a, 0x0000001b, 0x0000000a, 0x0000000c,
+        0x00000013, 0x0003003e, 0x0000001b, 0x00000019, 0x000100fd, 0x00010038,
+    };
+    const auto* p = reinterpret_cast<const uint8_t*>(spirv);
+    return {p, p + sizeof spirv};
+#endif
 }
 
 BufferUsage operator|(BufferUsage a, BufferUsage b) {
@@ -147,6 +182,33 @@ TEST(PipelineCache, KeptLoadedAndReplaced) {
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
+
+#if !defined(_WIN32)
+// An app that is killed, not closed: saved while it runs.
+TEST(PipelineCache, SavedWhileRunning) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "no GPU device";
+    const fs::path dir = freshDirectory();
+    device->setPipelineCacheDirectory(dir.string());
+    const auto bytes = computeShader();
+    ComputePipelineDescriptor desc{};
+    desc.compute.module = device->createShaderModule(bytes.data(), bytes.size());
+    desc.compute.entryPoint = "main";
+    BindGroupLayoutDescriptor layoutDesc{};
+    layoutDesc.entries = {{0, ShaderStage::compute, EntryObjectType::buffer, {{false, 0, EntryObjectBufferType::storage}}}};
+    PipelineLayoutDescriptor pipelineLayoutDesc{};
+    pipelineLayoutDesc.bindGroupLayouts = {device->createBindGroupLayout(layoutDesc)};
+    desc.layout = device->createPipelineLayout(pipelineLayoutDesc);
+    ASSERT_NE(device->createComputePipeline(desc), nullptr);
+    for (int i = 0; i < 100 && kept(dir).empty(); ++i) {
+        device->processEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(kept(dir).size(), 1u);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+#endif
 
 TEST(PipelineCache, NothingKeptWithoutADirectory) {
     if (!Device::createDefaultDevice(nullptr)) GTEST_SKIP() << "no GPU device";

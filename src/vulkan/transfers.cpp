@@ -12,62 +12,39 @@ constexpr VkDeviceSize kMaxIdleBytes = 32 * 1024 * 1024;
 constexpr VkDeviceSize kAlignment    = 256;  // any texel block, and optimalBufferCopyOffsetAlignment
 }
 
-void Transfers::init(VkDevice d, VkQueue q, VkCommandPool p, const VkPhysicalDeviceMemoryProperties& memory,
-                     std::mutex* gpuMutex) {
+void Transfers::init(VkDevice d, VkQueue q, const VkPhysicalDeviceMemoryProperties& memory,
+                     std::mutex* queueLock, std::shared_ptr<Recycler> r) {
     device = d;
     queue = q;
-    pool = p;
     memoryProperties = &memory;
-    mutex = gpuMutex;
+    queueMutex = queueLock;
+    recycler = std::move(r);
 }
 
-void Transfers::finishThrough(size_t index) {
-    for (size_t i = 0; i <= index; ++i) {
-        Running& r = running.front();
-        completed = r.serial;
-        if (r.cmd) vkFreeCommandBuffers(device, pool, 1, &r.cmd);
-        running.pop_front();
-    }
+void Transfers::finishFirst() {
+    completed = running.front().serial;
+    running.pop_front();
 }
 
 void Transfers::poll() {
     // In order: past the first one still running there is nothing done. A
     // lost device counts as done, it will never get further.
-    while (!running.empty() && vkGetFenceStatus(device, running.front().fence) != VK_NOT_READY) finishThrough(0);
+    while (!running.empty() && running.front().fence->status() != VK_NOT_READY) finishFirst();
 }
 
-uint64_t Transfers::submittedFrame(VkFence ringFence) {
-    running.push_back({++submitted, ringFence, nullptr, VK_NULL_HANDLE});
+uint64_t Transfers::submittedFrame(std::shared_ptr<Recycler::Fence> fence) {
+    std::lock_guard<std::mutex> lock(mutex);
+    running.push_back({++submitted, std::move(fence)});
     return submitted;
 }
 
-void Transfers::reusingFrame(VkFence ringFence) {
-    poll();
-    for (size_t i = running.size(); i-- > 0;) {
-        if (running[i].fence == ringFence) {
-            finishThrough(i);
-            return;
-        }
-    }
-}
-
-uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record) {
-    VkCommandBufferAllocateInfo allocInfo{};
-    allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool        = pool;
-    allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &allocInfo, &cmd) != VK_SUCCESS) return 0;
-
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(device, pool, 1, &cmd);
-        return 0;
-    }
-    auto owned = std::make_shared<Fence>(device, fence);
+uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record,
+                        std::shared_ptr<Recycler::Fence>* signals) {
+    auto fence = recycler->fence();
+    if (!fence) return 0;
+    auto commands = recycler->commands();
+    if (!commands) return 0;
+    const VkCommandBuffer cmd = commands->buffer;
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -80,69 +57,66 @@ uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record) {
     submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers    = &cmd;
-    if (vkQueueSubmit(queue, 1, &submitInfo, fence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(device, pool, 1, &cmd);
-        return 0;
-    }
-    running.push_back({++submitted, fence, std::move(owned), cmd});
+    if (vkQueueSubmit(queue, 1, &submitInfo, fence->fence) != VK_SUCCESS) return 0;
+    if (signals) *signals = fence;
+    std::lock_guard<std::mutex> lock(mutex);
+    running.push_back({++submitted, std::move(fence), std::move(commands)});
+    return submitted;
+}
+
+uint64_t Transfers::lastSubmitted() {
+    std::lock_guard<std::mutex> lock(mutex);
     return submitted;
 }
 
 bool Transfers::isDone(uint64_t serial) {
-    std::lock_guard<std::mutex> lock(*mutex);
+    std::lock_guard<std::mutex> lock(mutex);
     if (completed < serial) poll();
     return completed >= serial;
 }
 
 void Transfers::waitFor(uint64_t serial, const char* function) {
-    std::shared_ptr<Fence> fence;
+    if (isDone(serial)) return;
+    std::shared_ptr<Recycler::Fence> fence;
     {
-        std::lock_guard<std::mutex> lock(*mutex);
-        if (completed < serial) poll();
-        if (completed >= serial) return;
-        // Not a ring fence: submit() may reset it while this thread waits.
-        for (const Running& r : running) {
-            if (r.serial >= serial && r.owned) { fence = r.owned; break; }
-        }
-        if (!fence) {
-            // Everything written so far becomes visible to the CPU.
-            if (!run([](VkCommandBuffer cmd) {
-                    VkMemoryBarrier barrier{};
-                    barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                         0, 1, &barrier, 0, nullptr, 0, nullptr);
-                })) {
-                // Lost, or out of memory: the driver's own wait then.
-                detail::WaitScope wait(function);
-                vkQueueWaitIdle(queue);
-                poll();
-                return;
+        std::lock_guard<std::mutex> queueLock(*queueMutex);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            // Not a frame's: it lacks the barrier below.
+            for (const Running& r : running) {
+                if (r.serial >= serial && r.commands) { fence = r.fence; break; }
             }
-            fence = running.back().owned;
+        }
+        // Everything written so far becomes visible to the CPU.
+        if (!fence && !run([](VkCommandBuffer cmd) {
+                VkMemoryBarrier barrier{};
+                barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 1, &barrier, 0, nullptr, 0, nullptr);
+            }, &fence)) {
+            // Lost, or out of memory: the driver's own wait then.
+            fence = nullptr;
+            detail::WaitScope wait(function);
+            vkQueueWaitIdle(queue);
         }
     }
-    {
+    if (fence) {
         detail::WaitScope wait(function);
-        vkWaitForFences(device, 1, &fence->fence, VK_TRUE, UINT64_MAX);
+        fence->wait(UINT64_MAX);
     }
-    std::lock_guard<std::mutex> lock(*mutex);
+    std::lock_guard<std::mutex> lock(mutex);
     poll();
 }
 
 void Transfers::waitForAll(const char* function) {
-    uint64_t serial;
-    {
-        std::lock_guard<std::mutex> lock(*mutex);
-        serial = submitted;
-    }
-    waitFor(serial, function);
+    waitFor(lastSubmitted(), function);
 }
 
 Transfers::Staging Transfers::reserve(VkDeviceSize size) {
     if (size == 0) return {};
-    std::lock_guard<std::mutex> lock(*mutex);
+    std::lock_guard<std::mutex> lock(mutex);
     poll();
     auto take = [&](StagingBlock& b) {
         Staging s{&b, b.used, b.mapped + b.used};
@@ -194,21 +168,33 @@ Transfers::Staging Transfers::reserve(VkDeviceSize size) {
 
 void Transfers::release(Staging staging, uint64_t serial) {
     if (!staging) return;
+    std::lock_guard<std::mutex> lock(mutex);
     --staging.block->writers;
     staging.block->lastSerial = std::max(staging.block->lastSerial, serial);
 }
 
-void Transfers::endRecording() {
-    if (recordings == 0 || --recordings != 0) return;
-    for (auto& d : droppedWhileRecording) dropped.push_back({submitted, d});
-    droppedWhileRecording.clear();
+uint64_t Transfers::beginRecording() {
+    std::lock_guard<std::mutex> lock(mutex);
+    recordings.insert(++lastRecording);
+    return lastRecording;
+}
+
+void Transfers::endRecording(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex);
+    recordings.erase(id);
+    // Not only once nobody records: with several threads that may never be.
+    while (!droppedWhileRecording.empty() &&
+           (recordings.empty() || droppedWhileRecording.front().first < *recordings.begin())) {
+        dropped.push_back({submitted, droppedWhileRecording.front().second});
+        droppedWhileRecording.pop_front();
+    }
 }
 
 void Transfers::drop(const Dropped& d) {
     {
-        std::lock_guard<std::mutex> lock(*mutex);
-        if (recordings > 0) {
-            droppedWhileRecording.push_back(d);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!recordings.empty()) {
+            droppedWhileRecording.push_back({lastRecording, d});
             return;
         }
         if (completed < submitted) poll();
@@ -224,7 +210,7 @@ void Transfers::collect() {
     std::vector<Dropped> done;
     std::vector<std::unique_ptr<StagingBlock>> unused;
     {
-        std::lock_guard<std::mutex> lock(*mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         poll();
         while (!dropped.empty() && dropped.front().first <= completed) {
             done.push_back(dropped.front().second);
@@ -248,10 +234,10 @@ void Transfers::collect() {
 }
 
 void Transfers::shutdown() {
-    std::lock_guard<std::mutex> lock(*mutex);
-    if (!running.empty()) finishThrough(running.size() - 1);
+    std::lock_guard<std::mutex> lock(mutex);
+    while (!running.empty()) finishFirst();
     for (auto& [serial, d] : dropped) destroy(d);
-    for (auto& d : droppedWhileRecording) destroy(d);
+    for (auto& [recording, d] : droppedWhileRecording) destroy(d);
     for (auto& b : blocks) destroyBlock(*b);
     dropped.clear();
     droppedWhileRecording.clear();
@@ -265,9 +251,9 @@ void Transfers::destroyBlock(StagingBlock& b) {
 }
 
 void Transfers::destroy(const Dropped& d) {
+    if (d.framebuffer) vkDestroyFramebuffer(device, d.framebuffer, nullptr);
     if (d.view)   vkDestroyImageView(device, d.view, nullptr);
     if (d.image)  vkDestroyImage(device, d.image, nullptr);
     if (d.buffer) vkDestroyBuffer(device, d.buffer, nullptr);
     if (d.memory) vkFreeMemory(device, d.memory, nullptr);
-    if (d.fence)  vkDestroyFence(device, d.fence, nullptr);
 }

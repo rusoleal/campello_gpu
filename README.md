@@ -312,6 +312,8 @@ buffer->downloadAsync(0, size, data, [](bool ok) { /* ... */ });
 device->processEvents();
 ```
 
+Several threads may each record with a command encoder of their own at the same time (the web has only one).
+
 Debug builds of the library print a line when a call waits longer than 2 ms, with its name (at most one per second and function). `setSlowWaitReport()` changes the limit, turns it on in release builds, or calls your function instead; `blockingWaitCount()` counts the waits of the calling thread, for tests (`campello_gpu/wait_diagnostics.hpp`).
 
 ### Ray Tracing

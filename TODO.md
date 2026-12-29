@@ -361,7 +361,7 @@
 
 ## Missing implementations — Vulkan/Android
 
-- [ ] `Device::setPipelineCacheDirectory()` (0.45.0) is ignored on Vulkan: a `VkPipelineCache` loaded from and saved to that directory would keep compiled compute and render pipelines between runs, as Direct3D 12 does now.
+- [x] `Device::setPipelineCacheDirectory()` keeps pipelines on Vulkan too: a `VkPipelineCache`, one file per GPU and driver.
 - [x] `Device::createBindGroup()` — implemented
 - [x] `Device::getName()` — now queries `VkPhysicalDeviceProperties::deviceName`
 - [x] `Device::getEngineVersion()` — now queries `vkEnumerateInstanceVersion`
