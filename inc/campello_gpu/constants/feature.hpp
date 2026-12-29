@@ -28,11 +28,15 @@ namespace systems::leal::campello_gpu
         fp16,                   ///< 16-bit floating point (`half`) arithmetic in shader code
                                 ///< (Vulkan `shaderFloat16`, Metal native `half`, DirectX
                                 ///< `Native16BitShaderOpsSupported`, WebGPU `shader-f16`).
-        subgroupOperations      ///< Cross-invocation subgroup/SIMD-group/wave operations —
+        subgroupOperations,     ///< Cross-invocation subgroup/SIMD-group/wave operations —
                                 ///< ballot and arithmetic reductions (sum/min/max/etc.) across
                                 ///< a subgroup (Vulkan subgroup basic+ballot+arithmetic,
                                 ///< Metal SIMD-group functions, DirectX `WaveOps`, WebGPU
                                 ///< `subgroups`). Requires compute-stage support at minimum.
+        advancedBlendOperations ///< The advanced `BlendOperation`s (`multiply` … `exclusion`)
+                                ///< in a pipeline's blend state, done by the blending hardware
+                                ///< (Vulkan `VK_EXT_blend_operation_advanced`). Not on Metal,
+                                ///< DirectX or WebGPU, which have no such operations.
     };
 
 }

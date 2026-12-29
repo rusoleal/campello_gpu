@@ -85,6 +85,7 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
         platform/test_surface.cpp
         platform/test_temporal_upscaler.cpp
         platform/test_multiple_render_targets.cpp
+        platform/test_advanced_blend.cpp
         platform/test_shader_constants.cpp
     )
     # Device::createTextureFromDmaBuf()/getSupportedDmaBufModifiers()/

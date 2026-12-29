@@ -25,14 +25,49 @@ namespace systems::leal::campello_gpu {
         oneMinusDstAlpha      = 9,
     };
 
-    /** @brief Blend equation operator. Values match MTL::BlendOperation. */
+    /**
+     * @brief Blend equation operator. The first five values match MTL::BlendOperation.
+     *
+     * From `multiply` on, the advanced operations: the W3C compositing formulas
+     * (as Skia's and Flutter's blend modes of the same names), computed by the
+     * GPU's blending hardware from the shader's colour and the target's. The
+     * separable ones only: the hue / saturation / color / luminosity modes,
+     * which the extension also has, came out wrong on a driver tried (Adreno
+     * 642L), so they are left to shaders. Only
+     * where `Device::getFeatures()` has `Feature::advancedBlendOperations`,
+     * creating a pipeline with one fails elsewhere. With one, both the shader's
+     * output and the target are premultiplied, `color.operation` and
+     * `alpha.operation` must be the same operation, the factors are ignored, the
+     * alpha result is `as + ad - as*ad`, and the pipeline has a single colour
+     * target. Overlapping draws see each other's results: where the GPU doesn't
+     * do that by itself, the render pass encoder waits before each draw with
+     * such a pipeline (inside the pass, without ending it).
+     */
     enum class BlendOperation : unsigned long {
         add             = 0,
         subtract        = 1,
         reverseSubtract = 2,
         min             = 3,
         max             = 4,
+
+        multiply   = 100,
+        screen     = 101,
+        overlay    = 102,
+        darken     = 103,
+        lighten    = 104,
+        colorDodge = 105,
+        colorBurn  = 106,
+        hardLight  = 107,
+        softLight  = 108,
+        difference = 109,
+        exclusion  = 110,
     };
+
+    /** @brief Whether `op` is one of the advanced operations (`multiply` on). */
+    constexpr bool isAdvancedBlendOperation(BlendOperation op)
+    {
+        return static_cast<unsigned long>(op) >= static_cast<unsigned long>(BlendOperation::multiply);
+    }
 
     /** @brief One channel's contribution in a blend equation (src factor, dst factor, op). */
     struct BlendComponent {
@@ -145,5 +180,16 @@ namespace systems::leal::campello_gpu {
          */
         std::vector<ShaderConstant> constants;
     };
+
+    /** @brief Whether any of `fragment`'s targets blends with an advanced operation. */
+    inline bool usesAdvancedBlendOperation(const std::optional<FragmentDescriptor> &fragment)
+    {
+        if (!fragment) return false;
+        for (const auto &t : fragment->targets)
+            if (t.blend && (isAdvancedBlendOperation(t.blend->color.operation) ||
+                            isAdvancedBlendOperation(t.blend->alpha.operation)))
+                return true;
+        return false;
+    }
 
 }

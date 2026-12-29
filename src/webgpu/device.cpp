@@ -722,6 +722,8 @@ std::shared_ptr<ShaderModule> Device::createShaderModule(const char* wgslSource)
 }
 
 std::shared_ptr<RenderPipeline> Device::createRenderPipeline(const RenderPipelineDescriptor& descriptor) {
+    // No advanced blend operations here (Feature::advancedBlendOperations).
+    if (usesAdvancedBlendOperation(descriptor.fragment)) return nullptr;
     auto* deviceData = static_cast<WebGPUDeviceData*>(native);
 
     if (!descriptor.vertex.module) return nullptr;

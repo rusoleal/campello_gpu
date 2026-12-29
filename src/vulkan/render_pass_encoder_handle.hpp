@@ -89,6 +89,11 @@ namespace systems::leal::campello_gpu {
         VkQueryPool      queryPool             = VK_NULL_HANDLE;
         // True when using traditional vkCmdBeginRenderPass / vkCmdEndRenderPass.
         bool             usesTraditionalRenderPass = false;
+        // Non-coherent advanced blending (DeviceData::advancedBlendBarrier):
+        // a barrier before each draw while the bound pipeline is one with an
+        // advanced operation, so it sees what earlier draws wrote.
+        bool             advancedBlendBarrier  = false;
+        bool             advancedBlendPipeline = false;
     };
 
 }

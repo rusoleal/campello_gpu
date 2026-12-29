@@ -411,6 +411,7 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
 
     auto rpeHandle = new RenderPassEncoderHandle();
     rpeHandle->commandBuffer         = data->commandBuffer;
+    rpeHandle->advancedBlendBarrier  = data->deviceData && data->deviceData->advancedBlendBarrier;
     rpeHandle->isSwapchain           = isSwapchain;
     rpeHandle->sharedPresent         = sharedPresent;
     rpeHandle->currentSwapchainImage = isSwapchain ? firstImage : VK_NULL_HANDLE;
@@ -567,7 +568,8 @@ CommandEncoder::beginRenderPass(const BeginRenderPassDescriptor &descriptor) {
                 rp = rpIt->second;
             } else {
                 rp = buildRenderPass(data->device, colorFormat, depthFormat, colorLoadOp, finalLayout,
-                                      colorSampleCount, resolveFormat, extraColorFormats, depthOps);
+                                      colorSampleCount, resolveFormat, extraColorFormats, depthOps,
+                                      data->deviceData->advancedBlendBarrier);
                 rpCache.emplace(rpKey, rp);
             }
             cacheLock.unlock();

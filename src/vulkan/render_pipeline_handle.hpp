@@ -21,5 +21,7 @@ namespace systems::leal::campello_gpu
         /// sets against a destroyed layout is undefined (callers commonly drop
         /// the layout right after creating the pipeline, as on Metal).
         std::shared_ptr<PipelineLayout> layoutRef;
+        /// Blends with an advanced operation (see RenderPassEncoderHandle::advancedBlendBarrier).
+        bool advancedBlend = false;
     };
 }

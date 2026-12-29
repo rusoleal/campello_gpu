@@ -28,6 +28,25 @@ void RenderPassEncoder::beginOcclusionQuery(uint32_t queryIndex) {
     vkCmdBeginQuery(data->commandBuffer, data->queryPool, queryIndex, 0);
 }
 
+namespace {
+
+/// Before a draw with a non-coherent advanced-blend pipeline: earlier writes
+/// to each pixel are visible to its blend (the render pass's self-dependency,
+/// see buildRenderPass()).
+void advancedBlendBarrier(RenderPassEncoderHandle *data) {
+    if (!data->advancedBlendBarrier || !data->advancedBlendPipeline) return;
+    VkMemoryBarrier barrier{};
+    barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT;
+    vkCmdPipelineBarrier(data->commandBuffer,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+} // namespace
+
 void RenderPassEncoder::draw(uint32_t vertexCount, uint32_t instanceCount,
                               uint32_t firstVertex, uint32_t firstInstance) {
     auto data = (RenderPassEncoderHandle *)native;
@@ -37,6 +56,7 @@ void RenderPassEncoder::draw(uint32_t vertexCount, uint32_t instanceCount,
     // setBindGroup()/setPushConstants() already guard on pipelineLayout below.
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
     data->bindVertexBuffers();
+    advancedBlendBarrier(data);
     vkCmdDraw(data->commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
@@ -46,6 +66,7 @@ void RenderPassEncoder::drawIndexed(uint32_t indexCount, uint32_t instanceCount,
     auto data = (RenderPassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
     data->bindVertexBuffers();
+    advancedBlendBarrier(data);
     vkCmdDrawIndexed(data->commandBuffer, indexCount, instanceCount,
                      firstVertex, static_cast<int32_t>(baseVertex), firstInstance);
 }
@@ -57,6 +78,7 @@ void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer,
     auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndirectCommand)=16
     data->bindVertexBuffers();
+    advancedBlendBarrier(data);
     vkCmdDrawIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 16);
 }
 
@@ -67,6 +89,7 @@ void RenderPassEncoder::drawIndexedIndirect(std::shared_ptr<Buffer> indirectBuff
     auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
     // drawCount=1, stride=sizeof(VkDrawIndexedIndirectCommand)=20
     data->bindVertexBuffers();
+    advancedBlendBarrier(data);
     vkCmdDrawIndexedIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset, 1, 20);
 }
 
@@ -299,6 +322,7 @@ void RenderPassEncoder::setPipeline(const std::shared_ptr<RenderPipeline>& pipel
     if (pipe->pipeline == VK_NULL_HANDLE) return;
     vkCmdBindPipeline(data->commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline);
     data->pipelineLayout = pipe->pipelineLayout; // cache for setBindGroup
+    data->advancedBlendPipeline = pipe->advancedBlend;
 }
 
 void RenderPassEncoder::setScissorRect(float x, float y, float width, float height) {

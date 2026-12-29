@@ -327,6 +327,13 @@ namespace systems::leal::campello_gpu {
         // reflects what was enabled, not just what the hardware could support.
         bool fp16Enabled = false;
 
+        // VK_EXT_blend_operation_advanced enabled (Feature::advancedBlendOperations).
+        bool advancedBlendEnabled = false;
+        // Not coherent: RenderPassEncoder puts a barrier before each draw with
+        // an advanced-blend pipeline, and buildRenderPass() gives every render
+        // pass the self-dependency that barrier needs.
+        bool advancedBlendBarrier = false;
+
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
         // Whether VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf +
         // VK_EXT_image_drm_format_modifier were all enabled at device creation
@@ -596,4 +603,5 @@ VkRenderPass buildRenderPass(VkDevice device,
                               uint32_t sampleCount = 1,
                               VkFormat resolveFormat = VK_FORMAT_UNDEFINED,
                               const std::vector<VkFormat>& extraColorFormats = {},
-                              const systems::leal::campello_gpu::DepthAttachmentOps& depthOps = {});
+                              const systems::leal::campello_gpu::DepthAttachmentOps& depthOps = {},
+                              bool advancedBlendBarrier = false);
