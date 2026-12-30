@@ -15,6 +15,14 @@
 #include <campello_gpu/texture.hpp>
 #include <campello_gpu/texture_view.hpp>
 #include <campello_gpu/fence.hpp>
+#include <campello_gpu/bind_group.hpp>
+#include <campello_gpu/bind_group_layout.hpp>
+#include <campello_gpu/pipeline_layout.hpp>
+#include <campello_gpu/sampler.hpp>
+#include <campello_gpu/descriptors/bind_group_descriptor.hpp>
+#include <campello_gpu/descriptors/bind_group_layout_descriptor.hpp>
+#include <campello_gpu/descriptors/pipeline_layout_descriptor.hpp>
+#include <campello_gpu/descriptors/sampler_descriptor.hpp>
 #include <campello_gpu/constants/feature.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
 #include <campello_gpu/constants/texture_type.hpp>
@@ -154,6 +162,31 @@ const uint32_t kColourFragmentSpirv[] = {
 	0x0000000e,0x000100fd,0x00010038
 };
 
+// A fragment shader writing what it samples from a texture at binding 1
+// with a sampler at binding 2 (glslangValidator -V).
+const uint32_t kTextureFragmentSpirv[] = {
+	0x07230203,0x00010000,0x0008000b,0x00000018,0x00000000,0x00020011,0x00000001,0x0006000b,
+	0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+	0x0006000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000009,0x00030010,0x00000004,
+	0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,
+	0x00040005,0x00000009,0x6f6c6f63,0x00007275,0x00050005,0x0000000c,0x65745f75,0x72757478,
+	0x00000065,0x00050005,0x00000010,0x61735f75,0x656c706d,0x00000072,0x00040047,0x00000009,
+	0x0000001e,0x00000000,0x00040047,0x0000000c,0x00000021,0x00000001,0x00040047,0x0000000c,
+	0x00000022,0x00000000,0x00040047,0x00000010,0x00000021,0x00000002,0x00040047,0x00000010,
+	0x00000022,0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,
+	0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,0x00000004,0x00040020,0x00000008,
+	0x00000003,0x00000007,0x0004003b,0x00000008,0x00000009,0x00000003,0x00090019,0x0000000a,
+	0x00000006,0x00000001,0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,0x00040020,
+	0x0000000b,0x00000000,0x0000000a,0x0004003b,0x0000000b,0x0000000c,0x00000000,0x0002001a,
+	0x0000000e,0x00040020,0x0000000f,0x00000000,0x0000000e,0x0004003b,0x0000000f,0x00000010,
+	0x00000000,0x0003001b,0x00000012,0x0000000a,0x00040017,0x00000014,0x00000006,0x00000002,
+	0x0004002b,0x00000006,0x00000015,0x3f000000,0x0005002c,0x00000014,0x00000016,0x00000015,
+	0x00000015,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,
+	0x0004003d,0x0000000a,0x0000000d,0x0000000c,0x0004003d,0x0000000e,0x00000011,0x00000010,
+	0x00050056,0x00000012,0x00000013,0x0000000d,0x00000011,0x00050057,0x00000007,0x00000017,
+	0x00000013,0x00000016,0x0003003e,0x00000009,0x00000017,0x000100fd,0x00010038
+};
+
 constexpr uint32_t kSize = 8;
 
 struct Fixture {
@@ -190,7 +223,8 @@ std::shared_ptr<RenderPipeline> colourPipeline(const Fixture& f, const Rgba& col
 
 // Clears to `dst`, then draws each pipeline over the whole target in one pass.
 Rgba drawAndRead(const Fixture& f, const Rgba& dst,
-                 const std::vector<std::shared_ptr<RenderPipeline>>& pipelines) {
+                 const std::vector<std::shared_ptr<RenderPipeline>>& pipelines,
+                 const std::shared_ptr<BindGroup>& bindGroup = nullptr) {
     auto encoder = f.device->createCommandEncoder();
     BeginRenderPassDescriptor desc{};
     ColorAttachment ca{};
@@ -204,6 +238,7 @@ Rgba drawAndRead(const Fixture& f, const Rgba& dst,
     pass->setScissorRect(0, 0, kSize, kSize);
     for (const auto& p : pipelines) {
         pass->setPipeline(p);
+        if (bindGroup) pass->setBindGroup(0, bindGroup);
         pass->draw(3, 1, 0, 0);
     }
     pass->end();
@@ -245,6 +280,17 @@ TEST(AdvancedBlend, WithoutTheFeatureAPipelineCantUseThem) {
     fragment.targets = {target};
     desc.fragment = fragment;
     EXPECT_EQ(device->createRenderPipeline(desc), nullptr);
+}
+
+// A CPU rasterizer doesn't report them (see the device's comment): lavapipe
+// drew a UI's blended layers as if they weren't there.
+TEST(AdvancedBlend, NotOnACpuRasterizer) {
+    auto device = tryCreateDevice();
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    const std::string name = device->getName();
+    if (name.find("llvmpipe") == std::string::npos && name.find("SwiftShader") == std::string::npos)
+        GTEST_SKIP() << "Not a CPU rasterizer: " << name;
+    EXPECT_FALSE(hasAdvancedBlend(device));
 }
 
 #if defined(__ANDROID__) || (defined(__linux__) && !defined(__EMSCRIPTEN__))
@@ -311,6 +357,86 @@ TEST_F(AdvancedBlendDraw, ADrawSeesTheOneBeforeIt) {
     expectNear(drawAndRead(f, dst, {mul, mul, mul}),
                blend(BlendOperation::multiply, src, blend(BlendOperation::multiply, src, once)),
                "multiply three times");
+}
+
+// The source colour sampled from a texture through a bind group, as a UI
+// compositing a layer does.
+TEST_F(AdvancedBlendDraw, ASourceSampledFromATexture) {
+    const Rgba dst{0.8f, 0.4f, 0.2f, 1.0f};
+    const Rgba src{0.3f, 0.6f, 0.9f, 1.0f};
+    auto texture = f.device->createTexture(
+        TextureType::tt2d, PixelFormat::rgba8unorm, 1, 1, 1, 1, 1,
+        static_cast<TextureUsage>(static_cast<int>(TextureUsage::textureBinding) |
+                                  static_cast<int>(TextureUsage::copyDst)));
+    ASSERT_NE(texture, nullptr);
+    uint8_t texel[4];
+    for (int i = 0; i < 4; i++) texel[i] = static_cast<uint8_t>(std::lround(src[i] * 255.0f));
+    ASSERT_TRUE(texture->upload(0, sizeof(texel), texel));
+    const Rgba sampled{texel[0] / 255.0f, texel[1] / 255.0f, texel[2] / 255.0f, texel[3] / 255.0f};
+
+    EntryObject textureEntry{};
+    textureEntry.binding = 1;
+    textureEntry.visibility = ShaderStage::fragment;
+    textureEntry.type = EntryObjectType::texture;
+    textureEntry.data.texture.multisampled = false;
+    textureEntry.data.texture.sampleType = EntryObjectTextureType::ttFloat;
+    textureEntry.data.texture.viewDimension = TextureType::tt2d;
+    EntryObject samplerEntry{};
+    samplerEntry.binding = 2;
+    samplerEntry.visibility = ShaderStage::fragment;
+    samplerEntry.type = EntryObjectType::sampler;
+    samplerEntry.data.sampler.type = EntryObjectSamplerType::filtering;
+    BindGroupLayoutDescriptor layoutDesc{};
+    layoutDesc.entries = {textureEntry, samplerEntry};
+    auto bindGroupLayout = f.device->createBindGroupLayout(layoutDesc);
+    ASSERT_NE(bindGroupLayout, nullptr);
+    PipelineLayoutDescriptor pipelineLayoutDesc{};
+    pipelineLayoutDesc.bindGroupLayouts = {bindGroupLayout};
+    auto pipelineLayout = f.device->createPipelineLayout(pipelineLayoutDesc);
+    ASSERT_NE(pipelineLayout, nullptr);
+    SamplerDescriptor samplerDesc{};
+    samplerDesc.magFilter = FilterMode::fmNearest;
+    samplerDesc.minFilter = FilterMode::fmNearest;
+    samplerDesc.addressModeU = WrapMode::clampToEdge;
+    samplerDesc.addressModeV = WrapMode::clampToEdge;
+    samplerDesc.addressModeW = WrapMode::clampToEdge;
+    samplerDesc.lodMinClamp = 0.0;
+    samplerDesc.lodMaxClamp = 1000.0;
+    samplerDesc.maxAnisotropy = 1.0;
+    auto sampler = f.device->createSampler(samplerDesc);
+    ASSERT_NE(sampler, nullptr);
+    BindGroupDescriptor bindGroupDesc{};
+    bindGroupDesc.layout = bindGroupLayout;
+    bindGroupDesc.entries = {{1, texture}, {2, sampler}};
+    auto bindGroup = f.device->createBindGroup(bindGroupDesc, true);  // used across frames
+    ASSERT_NE(bindGroup, nullptr);
+    auto fs = f.device->createShaderModule(reinterpret_cast<const uint8_t*>(kTextureFragmentSpirv),
+                                           sizeof(kTextureFragmentSpirv));
+    ASSERT_NE(fs, nullptr);
+
+    for (auto op : {BlendOperation::multiply, BlendOperation::overlay, BlendOperation::difference}) {
+        FragmentDescriptor fragment{};
+        fragment.module = fs;
+        fragment.entryPoint = "main";
+        ColorState target{PixelFormat::rgba8unorm, ColorWrite::all};
+        BlendState b;
+        b.color = {BlendFactor::one, BlendFactor::oneMinusSrcAlpha, op};
+        b.alpha = b.color;
+        target.blend = b;
+        fragment.targets = {target};
+        RenderPipelineDescriptor desc{};
+        desc.layout = pipelineLayout;
+        desc.vertex.module = f.vs;
+        desc.vertex.entryPoint = "main";
+        desc.fragment = fragment;
+        desc.topology = PrimitiveTopology::triangleList;
+        desc.cullMode = CullMode::none;
+        desc.frontFace = FrontFace::ccw;
+        auto p = f.device->createRenderPipeline(desc);
+        ASSERT_NE(p, nullptr);
+        const std::string what = "sampled, operation " + std::to_string(static_cast<int>(op));
+        expectNear(drawAndRead(f, dst, {p}, bindGroup), blend(op, sampled, dst), what.c_str());
+    }
 }
 
 TEST_F(AdvancedBlendDraw, DifferentOperationsForColourAndAlphaAreRefused) {
