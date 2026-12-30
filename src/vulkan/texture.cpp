@@ -9,6 +9,7 @@
 #include "texture_view_handle.hpp"
 #include "buffer_handle.hpp"
 #include "common.hpp"
+#include "../common/texture_layout.hpp"
 
 using namespace systems::leal::campello_gpu;
 
@@ -37,12 +38,12 @@ Texture::~Texture() {
     delete handle;
 }
 
-bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
-    auto handle = (TextureHandle *)native;
-
-    // Imported textures (dma-buf, AHardwareBuffer) have no CPU path:
-    // uploadSize is 0.
-    if (length == 0 || !data || offset > handle->uploadSize || length > handle->uploadSize - offset) return false;
+// Copies `mips`, one after the other in `data`, into `layer` from `firstMip`.
+static bool uploadMips(TextureHandle *handle, const std::vector<detail::MipLayout> &mips, uint32_t firstMip,
+                       uint32_t layer, bool wholeTexture, const void *data) {
+    uint64_t length = 0;
+    for (const auto &m : mips) length += m.bytes;
+    if (length == 0) return false;
 
     DeviceData *d = handle->deviceData;
     d->transfers.collect();
@@ -53,16 +54,18 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     // gpu_mutex also covers handle->currentLayout, and the queue:
     // uploads run on any thread (image loaders) while others submit.
     std::lock_guard<std::mutex> lock(d->gpu_mutex);
-    const uint64_t serial = d->transfers.run([&](VkCommandBuffer cmd) {
-        // Transition image → TRANSFER_DST_OPTIMAL.
+    const uint64_t serial = d->transfers.record(length, [&](VkCommandBuffer cmd) {
+        // Transition image → TRANSFER_DST_OPTIMAL. One subresource: from
+        // UNDEFINED, as it's overwritten whole and currentLayout may not be
+        // its own (see CommandEncoder::copyBufferToTexture()).
         VkImageMemoryBarrier barrier{};
         barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.oldLayout           = handle->currentLayout;
+        barrier.oldLayout           = wholeTexture ? handle->currentLayout.load() : VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image               = handle->image;
-        barrier.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, handle->mipLevels, 0, 1 };
+        barrier.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, firstMip, wholeTexture ? handle->mipLevels : 1, layer, 1 };
         barrier.srcAccessMask       = VK_ACCESS_MEMORY_WRITE_BIT;
         barrier.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
         // All stages: earlier frames may still be reading the old pixels.
@@ -71,52 +74,54 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
                              VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-        // Build one VkBufferImageCopy per mip level covered by the data.
         std::vector<VkBufferImageCopy> regions;
         uint64_t done = 0;
-        uint32_t w = handle->width;
-        uint32_t h = handle->height;
-        for (uint32_t mip = 0; mip < handle->mipLevels; mip++) {
-            uint64_t mipSize = (uint64_t)w * h * handle->depth * handle->samples
-                               * getPixelFormatSize(handle->pixelFormat) / 8;
-            if (done + mipSize > length) break; // stop when we run past uploaded data
-
-            VkBufferImageCopy region{};
-            region.bufferOffset                    = staging.offset + done;
-            region.bufferRowLength                 = 0; // tightly packed
-            region.bufferImageHeight               = 0; // tightly packed
-            region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-            region.imageSubresource.mipLevel       = mip;
-            region.imageSubresource.baseArrayLayer = 0;
-            region.imageSubresource.layerCount     = 1;
-            region.imageOffset                     = { 0, 0, 0 };
-            region.imageExtent                     = { w, h, handle->depth };
+        for (const auto &m : mips) {
+            VkBufferImageCopy region{};  // row length and height 0: tightly packed
+            region.bufferOffset     = staging.offset + done;
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, firstMip + (uint32_t)regions.size(), layer, 1 };
+            region.imageExtent      = { m.width, m.height, m.depth };
             regions.push_back(region);
-
-            done += mipSize;
-            w = std::max(1u, w / 2);
-            h = std::max(1u, h / 2);
+            done += m.bytes;
         }
+        vkCmdCopyBufferToImage(cmd, staging.block->buffer, handle->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<uint32_t>(regions.size()), regions.data());
 
-        if (!regions.empty()) {
-            vkCmdCopyBufferToImage(cmd, staging.block->buffer, handle->image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                   static_cast<uint32_t>(regions.size()), regions.data());
-        }
-
-        // Transition → SHADER_READ_ONLY_OPTIMAL so the image is ready for sampling.
+        // Transition → ready for sampling.
+        const VkImageLayout after = wholeTexture ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : layoutAfterCopy(handle);
         barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.newLayout     = after;
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,
                              VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,  // nobody waits for the fence
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
-        handle->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        handle->currentLayout = after;
     });
+    if (serial) handle->lastUpload = serial;
     d->transfers.release(staging, serial);
     return serial != 0;
+}
+
+static uint32_t depthOf(const TextureHandle *h) { return h->textureType == TextureType::tt3d ? h->depth : 1; }
+
+bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
+    auto handle = (TextureHandle *)native;
+
+    // Imported textures (dma-buf, AHardwareBuffer) have no CPU path:
+    // uploadSize is 0.
+    if (length == 0 || !data || offset > handle->uploadSize || length > handle->uploadSize - offset) return false;
+    return uploadMips(handle, detail::mipsIn(length, handle->pixelFormat, handle->width, handle->height,
+                                             depthOf(handle), handle->mipLevels), 0, 0, true, data);
+}
+
+bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length) {
+    auto handle = (TextureHandle *)native;
+    if (!data || handle->uploadSize == 0 || mipLevel >= handle->mipLevels || arrayLayer >= handle->arrayLayers) return false;
+    const auto mip = detail::mipLayout(handle->pixelFormat, handle->width, handle->height, depthOf(handle), mipLevel);
+    return length >= mip.bytes && uploadMips(handle, {mip}, mipLevel, arrayLayer, false, data);
 }
 
 std::shared_ptr<TextureView> Texture::createView(PixelFormat format,
@@ -330,4 +335,68 @@ void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, 
                       ok = ok && readback && readHostVisible(readback.get(), 0, length, data);
                       if (callback) callback(ok);
                   });
+}
+
+void Texture::uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length,
+                          std::function<void(bool)> callback) {
+    auto handle = (TextureHandle *)native;
+    DeviceData *d = handle->deviceData;
+    const bool valid = data && handle->uploadSize != 0 && mipLevel < handle->mipLevels && arrayLayer < handle->arrayLayers;
+    const auto mip = detail::mipLayout(handle->pixelFormat, handle->width, handle->height, depthOf(handle), mipLevel);
+    // An earlier upload() still to run may move every mip to another layout.
+    const bool copyQueue = valid && length >= mip.bytes && d->hasCopyQueue() && d->transfers.isDone(handle->lastUpload);
+    if (!copyQueue) {
+        const bool uploaded = valid && upload(mipLevel, arrayLayer, data, length);
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) {
+            if (callback) callback(ok && uploaded);
+        });
+        return;
+    }
+
+    // Released by the copy queue's family, acquired by the graphics one: the
+    // same barrier on both. In one family it's an ordinary one, only once.
+    const bool families = d->copyQueueFamily != d->queueFamilyIndex;
+    VkImageMemoryBarrier handOver{};
+    handOver.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    handOver.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    handOver.newLayout           = layoutAfterCopy(handle);
+    handOver.srcQueueFamilyIndex = families ? d->copyQueueFamily : VK_QUEUE_FAMILY_IGNORED;
+    handOver.dstQueueFamilyIndex = families ? d->queueFamilyIndex : VK_QUEUE_FAMILY_IGNORED;
+    handOver.image               = handle->image;
+    handOver.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1, arrayLayer, 1 };
+
+    uint64_t serial = 0;
+    d->copyTransfers.collect();
+    if (Transfers::Staging staging = d->copyTransfers.reserve(mip.bytes)) {
+        memcpy(staging.data, data, mip.bytes);
+        std::lock_guard<std::mutex> lock(d->copyMutex);
+        serial = d->copyTransfers.record(mip.bytes, [&](VkCommandBuffer cmd) {
+            VkImageMemoryBarrier begin = handOver;  // contents discarded, so no ownership to acquire
+            begin.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
+            begin.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            begin.srcQueueFamilyIndex = begin.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            begin.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &begin);
+            VkBufferImageCopy region{};  // row length and height 0: tightly packed
+            region.bufferOffset     = staging.offset;
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, arrayLayer, 1 };
+            region.imageExtent      = { mip.width, mip.height, mip.depth };
+            vkCmdCopyBufferToImage(cmd, staging.block->buffer, handle->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   1, &region);
+            VkImageMemoryBarrier release = handOver;
+            release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &release);
+        });
+        d->copyTransfers.release(staging, serial);
+    }
+    d->whenCopied(serial, [self = shared_from_this(), handle, handOver, families](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier acquire = handOver;
+        if (!families) acquire.oldLayout = acquire.newLayout;  // it has it already
+        acquire.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &acquire);
+        handle->currentLayout = acquire.newLayout;
+    }, [callback = std::move(callback)](bool ok) { if (callback) callback(ok); });
 }

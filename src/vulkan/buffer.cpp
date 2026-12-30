@@ -90,7 +90,7 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
     memcpy(staging.data, data, length);
 
     std::lock_guard<std::mutex> lock(d->gpu_mutex);
-    const uint64_t serial = d->transfers.run([&](VkCommandBuffer cmd) {
+    const uint64_t serial = d->transfers.record(length, [&](VkCommandBuffer cmd) {
         // In order with the work before and after it, which nobody waits for.
         VkMemoryBarrier barrier{};
         barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -206,4 +206,49 @@ void Buffer::downloadAsync(uint64_t offset, uint64_t length, void *data,
                       }
                       if (callback) callback(ok);
                   });
+}
+
+void Buffer::uploadAsync(uint64_t offset, uint64_t length, const void *data, std::function<void(bool)> callback) {
+    auto handle = (VulkanBufferHandle *)native;
+    DeviceData *d = handle->deviceData;
+    const bool valid = data && length > 0 && offset <= handle->size && length <= handle->size - offset;
+    if (!valid || handle->isHostVisible || !d->hasCopyQueue()) {
+        const bool uploaded = upload(offset, length, const_cast<void *>(data));
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) {
+            if (callback) callback(ok && uploaded);
+        });
+        return;
+    }
+
+    // As in Texture::uploadAsync().
+    const bool families = d->copyQueueFamily != d->queueFamilyIndex;
+    VkBufferMemoryBarrier handOver{};
+    handOver.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    handOver.srcQueueFamilyIndex = families ? d->copyQueueFamily : VK_QUEUE_FAMILY_IGNORED;
+    handOver.dstQueueFamilyIndex = families ? d->queueFamilyIndex : VK_QUEUE_FAMILY_IGNORED;
+    handOver.buffer              = handle->buffer;
+    handOver.offset              = offset;
+    handOver.size                = length;
+
+    uint64_t serial = 0;
+    d->copyTransfers.collect();
+    if (Transfers::Staging staging = d->copyTransfers.reserve(length)) {
+        memcpy(staging.data, data, length);
+        std::lock_guard<std::mutex> lock(d->copyMutex);
+        serial = d->copyTransfers.record(length, [&](VkCommandBuffer cmd) {
+            VkBufferCopy region{staging.offset, offset, length};
+            vkCmdCopyBuffer(cmd, staging.block->buffer, handle->buffer, 1, &region);
+            VkBufferMemoryBarrier release = handOver;
+            release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 1, &release, 0, nullptr);
+        });
+        d->copyTransfers.release(staging, serial);
+    }
+    d->whenCopied(serial, [self = shared_from_this(), handOver](VkCommandBuffer cmd) {
+        VkBufferMemoryBarrier acquire = handOver;
+        acquire.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 1, &acquire, 0, nullptr);
+    }, [callback = std::move(callback)](bool ok) { if (callback) callback(ok); });
 }

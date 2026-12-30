@@ -303,6 +303,14 @@ Every function is one or the other, and the same on every backend. The header co
 | `Device::createCommandEncoder()` | `tryCreateCommandEncoder()`: `nullptr` instead of waiting |
 | `Device::copyExternalImageToTexture()` | `CommandEncoder::copyExternalImageToTexture()` |
 
+**Uploading.** `upload()` is for data the next frame needs: whatever is submitted after it sees the new contents. Uploads are sent to the GPU together, ahead of the next `submit()`, so many small ones cost little. `uploadAsync()` is for data that arrives while the app runs, such as a sharper mip level or the meshes of the next street:
+
+```cpp
+texture->uploadAsync(mipLevel, arrayLayer, pixels, size, [=](bool ok) { /* now commands may use this mip level */ });
+```
+
+On a discrete GPU (Vulkan, Direct3D 12) it copies on the GPU's copy queue, beside the rendering, and no frame waits for it. Elsewhere it's `upload()`, and the callback comes with the next `processEvents()`. `CAMPELLO_GPU_COPY_QUEUE=0` in the environment turns the copy queue off, `=1` asks for one on an integrated GPU too. `campello_gpu_upload_bench` (built with the integration tests) measures what uploads cost a frame.
+
 Results of the `...Async()` functions arrive in `Device::processEvents()`, on the thread that calls it, and nowhere else. **Without it the callbacks never run.** Call it once a frame:
 
 ```cpp

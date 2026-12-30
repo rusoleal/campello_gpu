@@ -646,6 +646,7 @@ namespace systems::leal::campello_gpu {
             VkResult result;
             {
                 std::lock_guard<std::mutex> queueLock(d->gpu_mutex);  // the queue is shared
+                d->transfers.flush();  // earlier uploads go first
                 result = vkQueueSubmit(d->graphicsQueue, 1, &submit, c->fence);
             }
             detail::WaitScope wait("Device::copyExternalImageToTexture");

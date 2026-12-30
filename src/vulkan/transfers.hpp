@@ -20,7 +20,8 @@ namespace systems::leal::campello_gpu {
      * Every submission to the queue gets the next serial. The queue signals
      * fences in submission order, so "serial n is done" covers all before it.
      * On top of that:
-     *  - run(): one-shot copies (uploads, downloads), without waiting;
+     *  - record(): uploads, collected and sent ahead of the next submission;
+     *  - run(): other one-shot copies (downloads), without waiting;
      *  - staging memory for uploads, reused once the GPU has read it;
      *  - dropped objects, destroyed once no submission can use them.
      *
@@ -62,8 +63,22 @@ namespace systems::leal::campello_gpu {
 
         // ── The caller holds `queueMutex` ──
 
-        /// A submission was made that signals `fence` when done. Its serial.
-        uint64_t submittedFrame(std::shared_ptr<Recycler::Fence> fence);
+        /// Records an upload of `bytes`. It isn't submitted: it goes out ahead
+        /// of the next submission, together with the others recorded by then
+        /// (a submission costs the CPU 0.4 ms on Adreno, and the GPU 0.06).
+        /// The serial it will have, or 0 on failure.
+        uint64_t record(VkDeviceSize bytes, const std::function<void(VkCommandBuffer)>& record);
+        /// Submits what record() collected, if anything: before work that
+        /// goes to the queue some other way, or when none may follow.
+        void flush();
+        /// For whoever submits a frame: the uploads to put ahead of it in the
+        /// same vkQueueSubmit(), or null. submittedFrame() must follow, or
+        /// submitFailed() if the driver refused.
+        std::shared_ptr<Recycler::Commands> takeUploads();
+        /// A submission was made that signals `fence` when done, with the
+        /// result of takeUploads(). Its serial.
+        uint64_t submittedFrame(std::shared_ptr<Recycler::Fence> fence, std::shared_ptr<Recycler::Commands> uploads);
+        void submitFailed();
         /// Records with `record`, submits. The serial, or 0 on failure.
         /// `signals`: receives the fence of the submission.
         uint64_t run(const std::function<void(VkCommandBuffer)>& record,
@@ -78,6 +93,7 @@ namespace systems::leal::campello_gpu {
         /// objects dropped meanwhile, which wait for it.
         uint64_t beginRecording();
         void endRecording(uint64_t id);
+        /// Includes uploads not submitted yet: waitFor() does that.
         uint64_t lastSubmitted();
         /// Never waits.
         bool isDone(uint64_t serial);
@@ -98,7 +114,8 @@ namespace systems::leal::campello_gpu {
         struct Running {
             uint64_t                         serial;
             std::shared_ptr<Recycler::Fence> fence;
-            std::shared_ptr<Recycler::Commands> commands;  // null: a frame, not from run()
+            std::shared_ptr<Recycler::Commands> commands;  // null: a frame or uploads, not from run()
+            std::shared_ptr<Recycler::Commands> uploads;   // what went ahead of it, or null
         };
 
         VkDevice      device = VK_NULL_HANDLE;
@@ -107,6 +124,12 @@ namespace systems::leal::campello_gpu {
         std::mutex*   queueMutex = nullptr;
         std::mutex    mutex;  // everything below
         std::shared_ptr<Recycler>    recycler;
+
+        // What record() collected. The command buffer is under `queueMutex`
+        // only; `uploadsPending` stays until the submission has its serial.
+        std::shared_ptr<Recycler::Commands> uploads;
+        VkDeviceSize                        uploadBytes = 0;
+        bool                                uploadsPending = false;
 
         uint64_t            submitted = 0;
         uint64_t            completed = 0;
@@ -120,6 +143,8 @@ namespace systems::leal::campello_gpu {
         std::deque<std::pair<uint64_t, Dropped>>   droppedWhileRecording;
         std::deque<std::pair<uint64_t, Dropped>>   dropped;
 
+        /// The last serial given out: the uploads' is the next submission's.
+        uint64_t lastSerial() const { return submitted + (uploadsPending ? 1 : 0); }
         void poll();
         void finishFirst();
         void destroyBlock(StagingBlock& block);

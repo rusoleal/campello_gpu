@@ -27,16 +27,6 @@
 using namespace systems::leal::campello_gpu;
 
 namespace {
-    // The layout a copy leaves its destination in. Bind groups describe
-    // sampled textures as SHADER_READ_ONLY_OPTIMAL (createBindGroup), so a
-    // texture that can be sampled must end there, as Texture::upload() does:
-    // GENERAL made every later draw sampling it invalid
-    // (VUID-vkCmdDraw-None-09600; Adreno tolerated it). GENERAL otherwise.
-    VkImageLayout layoutAfterCopy(const TextureHandle* t)
-    {
-        return ((int)t->usage & (int)TextureUsage::textureBinding) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                                                    : VK_IMAGE_LAYOUT_GENERAL;
-    }
 }
 
 // Extern function pointers for VK_KHR_dynamic_rendering (loaded in device.cpp)

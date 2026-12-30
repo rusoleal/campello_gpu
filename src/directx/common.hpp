@@ -23,6 +23,7 @@ typedef HANDLE HMONITOR;
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <vector>
 #include <map>
 #include <set>
@@ -99,6 +100,258 @@ struct FrameLatency {
     /// A frame that wasn't queued (occluded window) keeps its turn.
     void presented(HRESULT result) { if (result == S_OK) claimed = false; }
     ~FrameLatency() { if (turn) CloseHandle(turn); }
+};
+
+// The copies between the CPU and GPU memory on one queue.
+struct TransferQueue {
+    // Copies from the CPU into GPU memory (Buffer::upload(), Texture::upload()).
+    // They are recorded into one command list, executed ahead of the next
+    // submission or download (flush()): an ExecuteCommandLists() for
+    // each costs the CPU and the GPU more than a small copy itself. Whatever
+    // is submitted after upload() returns sees the new contents, so there is
+    // nothing to wait for. Staging memory, allocators and lists are reused
+    // once the GPU is done with them. Thread-safe: images are uploaded from
+    // worker threads, and don't wait for each other while they copy.
+    struct StagingBlock {
+        ID3D12Resource* resource = nullptr;
+        uint8_t*        mapped   = nullptr;
+        UINT64          size     = 0;
+        UINT64          used     = 0;
+        UINT64          serial   = 0;  // fence's value once the GPU is done with it
+        uint32_t        writers  = 0;  // being filled
+    };
+    struct TransferList {
+        ID3D12CommandAllocator*    alloc = nullptr;
+        ID3D12GraphicsCommandList* list  = nullptr;
+        UINT64                     serial = 0;
+        void release() {
+            if (list)  list->Release();
+            if (alloc) alloc->Release();
+        }
+    };
+    static constexpr UINT64 kStagingBlock     = 4ull << 20;
+    static constexpr UINT64 kMaxIdleStaging   = 32ull << 20;
+    static constexpr UINT64 kMaxPendingUpload = 8ull << 20;  // more than this doesn't wait for a submission
+    static constexpr size_t kMaxIdleLists     = 16;
+    ID3D12Device*           device = nullptr;
+    ID3D12CommandQueue*     queue  = nullptr;
+    D3D12_COMMAND_LIST_TYPE type   = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // Under mutex, all of it.
+    std::mutex                                 mutex;
+    ID3D12Fence*                               fence      = nullptr;
+    UINT64                                     fenceValue = 0;
+    std::vector<std::unique_ptr<StagingBlock>> stagingBlocks;
+    std::vector<TransferList>                  transferLists;    // executed: running or idle
+    TransferList                               pending;   // recording; list null: nothing pending
+    UINT64                                     pendingBytes     = 0;
+
+    /// fence's value once everything recorded so far is done.
+    UINT64 serial() const { return fenceValue + (pending.list ? 1 : 0); }
+
+    /// `fill(uint8_t*)` writes `bytes` of staging memory; `record(list,
+    /// staging, offset)` records the copy out of it. What serial() was then:
+    /// isDone() of it, once copied. 0 on failure.
+    template <typename Fill, typename Record>
+    UINT64 upload(UINT64 bytes, Fill&& fill, Record&& record) {
+        if (!device || !queue || bytes == 0) return 0;
+        StagingBlock* block  = nullptr;
+        UINT64        offset = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!fence || !(block = reserveStaging(bytes, offset))) return 0;
+        }
+        fill(block->mapped + offset);  // unlocked: it can be many MB
+        std::lock_guard<std::mutex> lock(mutex);
+        --block->writers;
+        if (!begin()) return 0;
+        record(pending.list, block->resource, offset);
+        const UINT64 last = block->serial = serial();
+        pendingBytes += bytes;
+        if (pendingBytes >= kMaxPendingUpload) execute();
+        return last;
+    }
+
+    /// Executes the uploads nothing was submitted after.
+    void flush() {
+        std::lock_guard<std::mutex> lock(mutex);
+        execute();
+    }
+
+    StagingBlock* reserveStaging(UINT64 bytes, UINT64& offset) {
+        const UINT64 done = fence->GetCompletedValue();
+        StagingBlock* use = nullptr;
+        UINT64 idleBytes = 0;
+        for (size_t i = 0; i < stagingBlocks.size();) {
+            StagingBlock& b = *stagingBlocks[i];
+            if (b.writers == 0 && b.serial <= done) b.used = 0;
+            if (b.size - b.used >= bytes && (!use || b.size < use->size || (b.size == use->size && b.used > use->used))) {
+                use = &b;
+            } else if (b.used == 0 && (idleBytes += b.size) > kMaxIdleStaging) {
+                idleBytes -= b.size;
+                b.resource->Release();
+                stagingBlocks.erase(stagingBlocks.begin() + i);
+                continue;
+            }
+            ++i;
+        }
+        if (!use) {
+            auto block = std::make_unique<StagingBlock>();
+            block->size = (std::max)(kStagingBlock, (bytes + 0xffff) & ~0xffffull);
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC rd = bufferDesc(block->size);
+            D3D12_RANGE noRead = { 0, 0 };
+            void* mapped = nullptr;
+            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                       nullptr, IID_PPV_ARGS(&block->resource)))) return nullptr;
+            if (FAILED(block->resource->Map(0, &noRead, &mapped))) {
+                block->resource->Release();
+                return nullptr;
+            }
+            block->mapped = static_cast<uint8_t*>(mapped);
+            use = block.get();
+            stagingBlocks.push_back(std::move(block));
+        }
+        offset = use->used;
+        // Textures start at multiples of 512.
+        const UINT64 align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        use->used = (std::min)(use->size, (use->used + bytes + align - 1) / align * align);
+        ++use->writers;
+        return use;
+    }
+
+    static D3D12_RESOURCE_DESC bufferDesc(UINT64 bytes) {
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width            = bytes;
+        rd.Height           = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels        = 1;
+        rd.Format           = DXGI_FORMAT_UNKNOWN;
+        rd.SampleDesc.Count = 1;
+        rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return rd;
+    }
+
+    // Makes sure pending is recording. Caller holds mutex.
+    bool begin() {
+        if (pending.list) return true;
+        const UINT64 done = fence->GetCompletedValue();
+        TransferList use;
+        for (auto it = transferLists.begin(); it != transferLists.end(); ++it) {
+            if (it->serial > done) continue;
+            use = *it;
+            transferLists.erase(it);
+            break;
+        }
+        if (use.list) {
+            if (FAILED(use.alloc->Reset()) || FAILED(use.list->Reset(use.alloc, nullptr))) { use.release(); return false; }
+        } else if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&use.alloc))) ||
+                   FAILED(device->CreateCommandList(0, type, use.alloc, nullptr, IID_PPV_ARGS(&use.list)))) {
+            use.release();
+            return false;
+        }
+        pending = use;
+        pendingBytes   = 0;
+        return true;
+    }
+
+    // Executes pending, if any. An ExecuteCommandLists() of its own:
+    // buffers go back to COMMON at its end. Caller holds mutex.
+    bool execute() {
+        if (!pending.list) return true;
+        TransferList now = std::exchange(pending, {});
+        if (FAILED(now.list->Close())) { now.release(); return false; }
+        ID3D12CommandList* lists[] = { now.list };
+        queue->ExecuteCommandLists(1, lists);
+        now.serial = ++fenceValue;
+        queue->Signal(fence, now.serial);
+        const UINT64 done = fence->GetCompletedValue();
+        size_t idle = 0;
+        auto keep = transferLists.begin();
+        for (auto& t : transferLists) {
+            if (t.serial <= done && ++idle > kMaxIdleLists) t.release();
+            else *keep++ = t;
+        }
+        transferLists.erase(keep, transferLists.end());
+        transferLists.push_back(now);
+        return true;
+    }
+
+    // Memory a download copies into; readable once `serial` is done
+    // (isDone(), waitFor()).
+    struct Readback {
+        ID3D12Resource* resource = nullptr;
+        UINT64          serial   = 0;
+        ~Readback() { if (resource) resource->Release(); }
+
+        /// Calls `read(const uint8_t*)`. False if it can't be mapped.
+        template <typename Read>
+        bool read(UINT64 bytes, Read&& read) {
+            void* mapped = nullptr;
+            D3D12_RANGE range = { 0, static_cast<SIZE_T>(bytes) }, noWrite = { 0, 0 };
+            if (FAILED(resource->Map(0, &range, &mapped))) return false;
+            read(static_cast<const uint8_t*>(mapped));
+            resource->Unmap(0, &noWrite);
+            return true;
+        }
+    };
+
+    // Submits `record(list, readback resource)`, without waiting. Null on
+    // failure. Whoever asked keeps the result until it's done.
+    template <typename Record>
+    std::shared_ptr<Readback> readBack(UINT64 bytes, Record&& record) {
+        if (!device || !queue || !fence || bytes == 0) return nullptr;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd = bufferDesc((bytes + 255) & ~255ull);
+        auto readback = std::make_shared<Readback>();
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&readback->resource)))) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!begin()) return nullptr;
+        record(pending.list, readback->resource);
+        if (!execute()) return nullptr;
+        readback->serial = fenceValue;
+        return readback;
+    }
+
+    bool isDone(UINT64 value) const { return !fence || fence->GetCompletedValue() >= value; }
+    /// Of everything so far. Never waits.
+    bool isIdle() {
+        std::lock_guard<std::mutex> lock(mutex);
+        execute();
+        return isDone(fenceValue);
+    }
+    /// For everything on the queue, also what others submitted.
+    void waitForAll(const char* function) {
+        if (!fence) return;
+        UINT64 value;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            execute();
+            value = ++fenceValue;
+            queue->Signal(fence, value);
+        }
+        waitFor(value, function);
+    }
+    void waitFor(UINT64 value, const char* function) {
+        if (isDone(value)) return;
+        detail::WaitScope wait(function);
+        fence->SetEventOnCompletion(value, nullptr);  // null event: returns once it's signaled
+    }
+
+    // At device destruction, once the GPU is idle.
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        pending.release();
+        pending = {};
+        for (auto& t : transferLists) t.release();
+        transferLists.clear();
+        for (auto& b : stagingBlocks) b->resource->Release();
+        stagingBlocks.clear();
+        if (fence) { fence->Release(); fence = nullptr; }
+    }
 };
 
 struct DeviceData {
@@ -696,6 +949,21 @@ struct DeviceData {
         device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&drawIndexedCmdSig));
     }
 
+    // Zeros to copy from, for CommandEncoder::clearBuffer(). New resources are
+    // zeroed. Null when out of memory.
+    static constexpr uint64_t kZeroBytes = 1ull << 20;
+    ID3D12Resource* zeros = nullptr;
+    ID3D12Resource* zeroBuffer() {
+        std::lock_guard<std::mutex> lock(firstUseMutex);
+        if (zeros) return zeros;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd = TransferQueue::bufferDesc(kZeroBytes);
+        device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                        nullptr, IID_PPV_ARGS(&zeros));
+        return zeros;
+    }
+
     void ensureDispatchCommandSignature() {
         std::lock_guard<std::mutex> lock(firstUseMutex);
         if (dispatchCmdSig) return;
@@ -737,35 +1005,28 @@ struct DeviceData {
     }
 
     bool isDone(UINT64 value) const { return !fence || fence->GetCompletedValue() >= value; }
-    bool isTransferDone(UINT64 value) const { return !uploadFence || uploadFence->GetCompletedValue() >= value; }
+    // Uploads and downloads, on `queue`, ahead of the next submission.
+    TransferQueue transfers;
+    // uploadAsync(): on a copy queue, a discrete GPU's DMA engine; no queue
+    // where there is none. What it wrote is used only once the CPU has seen
+    // it done, so `queue` never waits for it.
+    TransferQueue copyTransfers;
+    using Readback = TransferQueue::Readback;
     bool isIdle() {
         {
             std::lock_guard<std::mutex> lock(submitMutex);
             if (!isDone(fenceValue)) return false;
         }
-        std::lock_guard<std::mutex> lock(uploadMutex);
-        return isTransferDone(uploadFenceValue);
+        return transfers.isIdle();
     }
 
     // Block the CPU until the GPU has finished all submitted work.
     // `function`: see WaitScope.
     void waitForGpu(const char* function) {
-        if (!uploadFence) return;
-        UINT64 value;
-        {
-            // Not on `fence`: its values stand for submits (deferRelease()).
-            std::lock_guard<std::mutex> lock(uploadMutex);
-            value = ++uploadFenceValue;
-            queue->Signal(uploadFence, value);
-        }
-        waitForTransfer(value, function);
+        // Not on `fence`: its values stand for submits (deferRelease()).
+        copyTransfers.waitForAll(function);
+        transfers.waitForAll(function);
         collectReleases();
-    }
-
-    void waitForTransfer(UINT64 value, const char* function) {
-        if (isTransferDone(value)) return;
-        detail::WaitScope wait(function);
-        uploadFence->SetEventOnCompletion(value, nullptr);  // null event: returns once it's signaled
     }
 
     // Deferred release of resources the GPU may still use. A Texture or
@@ -786,9 +1047,21 @@ struct DeviceData {
     // released but kept for the next such buffer (takeFreeBuffer()):
     // creating and destroying a committed resource costs the CPU 0.1-0.5 ms
     // each on some drivers.
+    // Where a buffer lives (createBufferHandle()).
+    enum class BufferMemory {
+        upload,    // the CPU's memory, which the GPU only reads
+        shared,    // the CPU's memory, which the GPU can also copy into
+        gpu,       // the GPU's own memory
+        storage,   // the same, for unordered access
+        readback,
+    };
+    // The GPU has no memory of its own (integrated GPUs).
+    bool sharedMemoryGpu = true;
+
     struct FreeBuffer {
         ID3D12Resource* resource = nullptr;
-        void*           mapped   = nullptr;  // upload heap; null = default heap (storage)
+        void*           mapped   = nullptr;  // null: only the GPU sees it
+        BufferMemory    memory   = BufferMemory::upload;
         UINT64          capacity = 0;        // its size, a bufferCapacity(); 0 = not kept
     };
     enum class SlotHeap { srv, sampler, rtvExtra, dsv };
@@ -818,10 +1091,10 @@ struct DeviceData {
 
     // A kept buffer of this capacity the GPU is done with (its contents are
     // the previous owner's), or an empty one.
-    FreeBuffer takeFreeBuffer(UINT64 capacity, bool defaultHeap) {
+    FreeBuffer takeFreeBuffer(UINT64 capacity, BufferMemory memory) {
         std::lock_guard<std::mutex> lock(releaseMutex);
         for (auto it = freeBuffers.rbegin(); it != freeBuffers.rend(); ++it) {
-            if (it->capacity != capacity || (it->mapped == nullptr) != defaultHeap) continue;
+            if (it->capacity != capacity || it->memory != memory) continue;
             const FreeBuffer found = *it;
             freeBuffers.erase(std::next(it).base());
             freeBufferBytes -= found.capacity;
@@ -854,8 +1127,8 @@ struct DeviceData {
             release.fence     = fenceValue;
         }
         {
-            std::lock_guard<std::mutex> lock(uploadMutex);
-            release.transfer = uploadFenceValue;
+            std::lock_guard<std::mutex> lock(transfers.mutex);
+            release.transfer = transfers.serial();
         }
         std::lock_guard<std::mutex> lock(releaseMutex);
         pendingReleases.push_back(std::move(release));
@@ -903,7 +1176,7 @@ struct DeviceData {
         {
             std::lock_guard<std::mutex> lock(releaseMutex);
             const UINT64 done = everything || !fence ? UINT64_MAX : fence->GetCompletedValue();
-            const UINT64 transfersDone = everything || !uploadFence ? UINT64_MAX : uploadFence->GetCompletedValue();
+            const UINT64 transfersDone = everything || !transfers.fence ? UINT64_MAX : transfers.fence->GetCompletedValue();
             auto keep = pendingReleases.begin();
             for (auto& entry : pendingReleases) {
                 if (entry.recording != 0 && entry.recording < oldestRecording) {
@@ -933,172 +1206,6 @@ struct DeviceData {
         for (IUnknown* object : ready) object->Release();
     }
 
-    // Copies from the CPU into default-heap buffers and textures
-    // (Buffer::upload(), Texture::upload()). The copy runs on the queue, in
-    // order, so whatever is submitted after upload() returns sees the new
-    // contents: there is nothing to wait for. It used to wait, and since the
-    // queue is in order too, that meant waiting for every frame still on the
-    // GPU. Staging buffers, allocators and lists are reused once the GPU is
-    // done with them. Thread-safe: images are uploaded from worker threads.
-    struct UploadSlot {
-        ID3D12Resource*            staging  = nullptr;
-        void*                      mapped   = nullptr;
-        UINT64                     capacity = 0;
-        ID3D12CommandAllocator*    alloc    = nullptr;
-        ID3D12GraphicsCommandList* list     = nullptr;
-        UINT64                     fence    = 0;   // uploadFence's value once the GPU is done with it
-        bool                       once     = false;  // a download's: not reused
-
-        void release() {
-            if (list)    list->Release();
-            if (alloc)   alloc->Release();
-            if (staging) staging->Release();
-        }
-    };
-    static constexpr size_t kMaxIdleUploadSlots = 32;
-    std::mutex              uploadMutex;
-    ID3D12Fence*            uploadFence      = nullptr;
-    UINT64                  uploadFenceValue = 0;
-    std::vector<UploadSlot> uploadSlots;
-
-    // `fill(mapped)` writes `bytes` of staging memory; `record(list, staging)`
-    // records the copy out of it.
-    template <typename Fill, typename Record>
-    bool upload(UINT64 bytes, Fill&& fill, Record&& record) {
-        if (!device || !queue || bytes == 0) return false;
-        std::lock_guard<std::mutex> lock(uploadMutex);
-        if (!uploadFence) return false;
-
-        const UINT64 done = uploadFence->GetCompletedValue();
-
-        // The smallest idle slot it fits in; large or surplus idle ones go.
-        const UINT64 wanted = bufferCapacity(bytes) ? bufferCapacity(bytes) : ((bytes + 255) & ~255ull);
-        UploadSlot use;
-        size_t idle = 0;
-        auto keep = uploadSlots.begin();
-        for (auto& slot : uploadSlots) {
-            if (slot.fence > done) { *keep++ = slot; continue; }
-            if (!slot.once && slot.capacity >= wanted && slot.capacity <= wanted * 4 && (!use.staging || slot.capacity < use.capacity)) std::swap(slot, use);
-            if (!slot.staging) continue;
-            if (slot.once || bufferCapacity(slot.capacity) == 0 || idle >= kMaxIdleUploadSlots) { slot.release(); continue; }
-            ++idle;
-            *keep++ = slot;
-        }
-        uploadSlots.erase(keep, uploadSlots.end());
-
-        if (!use.staging) {
-            D3D12_HEAP_PROPERTIES hp = {};
-            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-            D3D12_RESOURCE_DESC rd = {};
-            rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width            = wanted;
-            rd.Height           = 1;
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels        = 1;
-            rd.Format           = DXGI_FORMAT_UNKNOWN;
-            rd.SampleDesc.Count = 1;
-            rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            D3D12_RANGE noRead  = { 0, 0 };
-            use.capacity = wanted;
-            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                       nullptr, IID_PPV_ARGS(&use.staging))) ||
-                FAILED(use.staging->Map(0, &noRead, &use.mapped)) ||
-                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&use.alloc))) ||
-                FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, use.alloc, nullptr, IID_PPV_ARGS(&use.list)))) {
-                use.release();
-                return false;
-            }
-        }
-        else if (FAILED(use.alloc->Reset()) || FAILED(use.list->Reset(use.alloc, nullptr))) {
-            use.release();
-            return false;
-        }
-
-        fill(use.mapped);
-        return runSlot(use, record);
-    }
-
-    // Records and executes `slot`, and keeps it until it's done. Caller holds
-    // uploadMutex. False on failure (the slot is released).
-    template <typename Record>
-    bool runSlot(UploadSlot& slot, Record&& record) {
-        record(slot.list, slot.staging);
-        if (FAILED(slot.list->Close())) { slot.release(); return false; }
-        ID3D12CommandList* lists[] = { slot.list };
-        queue->ExecuteCommandLists(1, lists);
-        slot.fence = ++uploadFenceValue;
-        queue->Signal(uploadFence, slot.fence);
-        uploadSlots.push_back(slot);
-        return true;
-    }
-
-    // Memory a download copies into; readable once `serial` is done
-    // (isTransferDone(), waitForTransfer()).
-    struct Readback {
-        ID3D12Resource* resource = nullptr;
-        UINT64          serial   = 0;
-        ~Readback() { if (resource) resource->Release(); }
-
-        /// Calls `read(const uint8_t*)`. False if it can't be mapped.
-        template <typename Read>
-        bool read(UINT64 bytes, Read&& read) {
-            void* mapped = nullptr;
-            D3D12_RANGE range = { 0, static_cast<SIZE_T>(bytes) }, noWrite = { 0, 0 };
-            if (FAILED(resource->Map(0, &range, &mapped))) return false;
-            read(static_cast<const uint8_t*>(mapped));
-            resource->Unmap(0, &noWrite);
-            return true;
-        }
-    };
-
-    // Submits `record(list, readback resource)`, without waiting. Null on failure.
-    template <typename Record>
-    std::shared_ptr<Readback> readBack(UINT64 bytes, Record&& record) {
-        if (!device || !queue || !uploadFence || bytes == 0) return nullptr;
-        D3D12_HEAP_PROPERTIES hp = {};
-        hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd = {};
-        rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width            = (bytes + 255) & ~255ull;
-        rd.Height           = 1;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels        = 1;
-        rd.Format           = DXGI_FORMAT_UNKNOWN;
-        rd.SampleDesc.Count = 1;
-        rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        auto readback = std::make_shared<Readback>();
-        UploadSlot slot;
-        slot.once = true;
-        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                   nullptr, IID_PPV_ARGS(&readback->resource)))) return nullptr;
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.alloc))) ||
-            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.alloc, nullptr, IID_PPV_ARGS(&slot.list)))) {
-            slot.release();
-            return nullptr;
-        }
-        slot.staging = readback->resource;
-        slot.staging->AddRef();
-        std::lock_guard<std::mutex> lock(uploadMutex);
-        // Finished downloads' lists go here too, not only in upload().
-        auto keep = uploadSlots.begin();
-        for (auto& s : uploadSlots) {
-            if (s.once && isTransferDone(s.fence)) s.release();
-            else *keep++ = s;
-        }
-        uploadSlots.erase(keep, uploadSlots.end());
-        if (!runSlot(slot, record)) return nullptr;
-        readback->serial = slot.fence;
-        return readback;
-    }
-
-    // At device destruction, once the GPU is idle.
-    void releaseUploads() {
-        std::lock_guard<std::mutex> lock(uploadMutex);
-        for (auto& slot : uploadSlots) slot.release();
-        uploadSlots.clear();
-        if (uploadFence) { uploadFence->Release(); uploadFence = nullptr; }
-    }
-
     // Blocks the CPU until the device-global fence reaches `value`, one that
     // Device::submit() signaled. 0: never submitted. `function`: see WaitScope.
     void waitForFenceValue(UINT64 value, const char* function) {
@@ -1126,6 +1233,10 @@ struct BufferHandle {
     ID3D12CommandQueue* queue = nullptr;  // for readback synchronization
     uint64_t        size      = 0;
     void*           mapped    = nullptr;  // persistently mapped upload-heap or readback-heap pointer
+    DeviceData::BufferMemory memory = DeviceData::BufferMemory::upload;
+    // Copies write it and other commands read it: their states are tracked
+    // (BufferStates).
+    bool            copiedInto = false;
     bool            isReadback = false;   // true if created as READBACK heap
     uint64_t        allocatedSize = 0;    // Actual GPU memory allocated (includes alignment)
     uint64_t        reuseCapacity = 0;    // DeviceData::bufferCapacity() if kept for reuse, else 0
@@ -1184,6 +1295,8 @@ struct TextureHandle {
     // state (RENDER_TARGET) ... is invalid for use as a
     // NON_PIXEL_SHADER_RESOURCE|PIXEL_SHADER_RESOURCE" without this.
     D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+    // TransferQueue's serial of the last upload(), for uploadAsync().
+    UINT64                lastUpload = 0;
 
     // A Surface's swapchain back buffer (see SurfaceData), not a texture from
     // Device::createTexture(). It starts each frame in PRESENT (== COMMON);
@@ -1401,6 +1514,42 @@ struct RayTracingPassEncoderHandle {
     BindGroupRootParams         groupParams;   // the current pipeline's
 };
 
+// The read states buffers were promoted to in a command list. A buffer starts
+// each list in COMMON and is promoted by its first use; reads add up, but a
+// copy into it after a read (or a read after a copy) needs a barrier.
+struct BufferStates {
+    std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> reads;
+
+    void read(const BufferHandle* b, D3D12_RESOURCE_STATES state) {
+        if (!b->copiedInto) return;
+        for (auto& r : reads) if (r.first == b->resource) { r.second |= state; return; }
+        reads.push_back({b->resource, state});
+    }
+    static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource   = resource;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        list->ResourceBarrier(1, &b);
+    }
+    /// Around a copy: `b` is in COMMON before it, and again after it.
+    void beforeCopy(ID3D12GraphicsCommandList* list, const BufferHandle* b) {
+        for (auto it = reads.begin(); it != reads.end(); ++it) {
+            if (it->first != b->resource) continue;
+            barrier(list, b->resource, it->second);
+            reads.erase(it);
+            return;
+        }
+    }
+    void afterCopy(ID3D12GraphicsCommandList* list, const BufferHandle* b, D3D12_RESOURCE_STATES state) {
+        using Memory = DeviceData::BufferMemory;
+        // Upload and readback heaps stay in their state.
+        if (b->memory != Memory::upload && b->memory != Memory::readback) barrier(list, b->resource, state);
+    }
+};
+
 struct CommandEncoderHandle {
     ID3D12CommandAllocator*    allocator         = nullptr;
     ID3D12GraphicsCommandList* cmdList           = nullptr;
@@ -1410,6 +1559,7 @@ struct CommandEncoderHandle {
     // transitions them back to PRESENT (see TextureHandle::isSurfaceImage).
     std::vector<TextureHandle*> surfaceImages;
     std::vector<std::shared_ptr<std::atomic<UINT64>>> copiedInto;  // BufferHandle::lastCopy
+    std::shared_ptr<BufferStates> bufferStates = std::make_shared<BufferStates>();
     uint64_t                   recording = 0;  // DeviceData::beginRecording()
     
     // GPU timestamp query resources
@@ -1421,6 +1571,7 @@ struct CommandEncoderHandle {
 struct RenderPassEncoderHandle {
     ID3D12GraphicsCommandList* cmdList    = nullptr;
     DeviceData*                deviceData = nullptr;
+    std::shared_ptr<BufferStates> bufferStates;  // the command encoder's
     BindGroupRootParams        groupParams;   // the current pipeline's
     // Index buffer state for drawIndexed
     D3D12_INDEX_BUFFER_VIEW    ibv        = {};
@@ -1470,6 +1621,7 @@ struct RenderPassEncoderHandle {
 struct ComputePassEncoderHandle {
     ID3D12GraphicsCommandList* cmdList     = nullptr;
     DeviceData*                deviceData  = nullptr;
+    std::shared_ptr<BufferStates> bufferStates;  // the command encoder's
     // Writable storage buffers bound in this pass (BindGroupHandle::
     // writableBuffers): end() returns them from UNORDERED_ACCESS to COMMON.
     std::vector<ID3D12Resource*> writtenBuffers;

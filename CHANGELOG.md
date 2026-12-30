@@ -2,7 +2,28 @@
 
 All notable changes to campello_gpu are documented here.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-30
+
+**Not run on a discrete GPU yet:** the copy queue and Direct3D 12's use of video memory were only forced on in tests on integrated GPUs, and Vulkan's hand-over between queue families hasn't run at all. If `uploadAsync()` misbehaves on one, `CAMPELLO_GPU_COPY_QUEUE=0` turns the copy queue off.
+
+### Added
+- **`Texture::upload(mipLevel, arrayLayer, data, length)`** writes one mip level of one array layer or cube face, on every backend.
+- **`Texture::uploadAsync()` and `Buffer::uploadAsync()`**, for streaming. On a discrete GPU with Vulkan or Direct3D 12 they copy on its copy queue, beside the rendering; the callback, in `Device::processEvents()`, says when commands may use the data. Elsewhere they are `upload()` plus the callback. `CAMPELLO_GPU_COPY_QUEUE=0` / `=1` turns the copy queue off / on.
+- `campello_gpu_upload_bench` (built with the integration tests): what uploads cost a frame.
+
+### Changed
+- **Uploads go to the GPU together**, ahead of the next `submit()`, `processEvents()` or download (Vulkan, Metal, Direct3D 12). Each was a submission of its own. On a Galaxy Tab S7 FE (Adreno 642L), 32 textures of 64x64 in a frame cost it 0.15 ms instead of 2.5, and their thread 1.3 ms instead of 6.8. On Direct3D 12 (Intel Iris 550), 16 textures of 256x256 cost a frame 0.9 ms instead of 24-31. Large ones cost what they did: that's the copy. Work you submit to `getNativeQueueHandle()` yourself: call that function again after uploading, it sends them.
+- `Texture::upload(offset, length, data)` takes a mip chain on Direct3D 12 and Metal too (they read mip level 0 only), and returns false when `length` is less than mip level 0. On the web it no longer writes the other layers of an array texture; they have the new overload.
+- Direct3D 12, discrete GPUs: vertex, index and indirect buffers live in the GPU's own memory, not in an upload heap that it reads over PCIe. `CAMPELLO_GPU_D3D12_DISCRETE=1` makes an integrated GPU do the same, for tests.
+
+### Fixed
+- Direct3D 12: `Texture::upload()` of block-compressed formats wrote past its staging memory.
+- Direct3D 12: copying into `copyDst` buffers that aren't storage was invalid (they were in an upload heap), and so was reading a buffer and copying into it in one command buffer. `clearBuffer()` did nothing on storage buffers.
+- Direct3D 12: threads uploading at the same time waited for each other's `memcpy`.
+- Metal: `Texture::upload()` of block-compressed formats passed the wrong row size.
+- Vulkan: a buffer that doesn't fit in the preferred memory (256 MB on discrete GPUs without resizable BAR) goes to another kind instead of failing.
+
+Tests: `Uploads.*`, `UploadBuffers.*`.
 
 ### Fixed (iPhone and iPad)
 - **`Device::getAdapters()` was empty** in an app whose minimum iOS version is below 18, on any device. It has the GPU now.

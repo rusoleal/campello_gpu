@@ -472,15 +472,17 @@ namespace systems::leal::campello_gpu {
         // queue every upload and submit of the other threads waits for it.
         VkQueue    presentQueue = VK_NULL_HANDLE;
         std::mutex presentMutex;
+        std::mutex copyMutex;  // for copyQueue, see below
 
         /// The lock for presentQueue. Not while holding gpu_mutex.
         std::unique_lock<std::mutex> lockPresentQueue() {
             return std::unique_lock<std::mutex>(presentQueue == graphicsQueue ? gpu_mutex : presentMutex);
         }
-        /// Both queues, for vkDeviceWaitIdle() or to drain them.
-        struct QueuesLock { std::unique_lock<std::mutex> graphics, present; };
+        /// Every queue, for vkDeviceWaitIdle() or to drain them.
+        struct QueuesLock { std::unique_lock<std::mutex> graphics, present, copy; };
         QueuesLock lockQueues() {
-            return {std::unique_lock<std::mutex>(gpu_mutex), std::unique_lock<std::mutex>(presentMutex)};
+            return {std::unique_lock<std::mutex>(gpu_mutex), std::unique_lock<std::mutex>(presentMutex),
+                    std::unique_lock<std::mutex>(copyMutex)};
         }
         /// Under lockQueues().
         void waitQueuesIdle() {
@@ -491,6 +493,29 @@ namespace systems::leal::campello_gpu {
         // Upload and download copies, staging memory and the destruction of
         // dropped objects: everything that depends on what the GPU has done.
         Transfers transfers;
+        // uploadAsync(): the same on the copy queue, a discrete GPU's DMA
+        // engine; not initialized where there is none (hasCopyQueue()). What it
+        // wrote is used only once the CPU has seen it done, so the graphics
+        // queue never waits for it. Its lock comes after gpu_mutex, if both.
+        Transfers  copyTransfers;
+        std::shared_ptr<Recycler> copyRecycler;
+        VkQueue    copyQueue = VK_NULL_HANDLE;
+        uint32_t   copyQueueFamily = 0;
+        bool hasCopyQueue() const { return copyQueue != VK_NULL_HANDLE; }
+
+        /// `finished`: the copy's callback, with false if it failed. It hands
+        /// the resource over to the graphics queue with `acquire` first.
+        void whenCopied(uint64_t serial, std::function<void(VkCommandBuffer)> acquire,
+                        std::function<void(bool)> finished) {
+            events.add([this, serial] { return copyTransfers.isDone(serial); },
+                       [this, serial, acquire = std::move(acquire), finished = std::move(finished)](bool ok) {
+                           if (ok) {
+                               std::lock_guard<std::mutex> lock(gpu_mutex);
+                               ok = serial != 0 && transfers.record(0, acquire) != 0;
+                           }
+                           finished(ok);
+                       });
+        }
         // Gone once `transfers` takes nothing any more: see DeviceOwner.
         std::shared_ptr<void> alive = std::make_shared<char>();
         /// Runs `destroy` once the GPU can't use what it destroys.

@@ -45,6 +45,7 @@
 #include "surface_handle.hpp"
 #include "command_encoder_handle.hpp"
 #include "common.hpp"
+#include "../common/texture_layout.hpp"
 
 using namespace systems::leal::campello_gpu;
 
@@ -532,6 +533,7 @@ Device::~Device()
             g_wayland_device = nullptr;
 
         // Wait for all GPU work to finish before tearing down.
+        if (deviceData->hasCopyQueue()) deviceData->copyTransfers.waitForAll("Device::~Device");
         deviceData->transfers.waitForAll("Device::~Device");
         vkDeviceWaitIdle(deviceData->device);
 
@@ -541,6 +543,7 @@ Device::~Device()
         for (auto& lane : deviceData->lanes)
             for (auto& slot : lane->slots) slot.commands.reset();
         deviceData->transfers.shutdown();
+        if (deviceData->hasCopyQueue()) deviceData->copyTransfers.shutdown();
         // After it: a dropped pipeline may hold the last reference to its layout.
         deviceData->alive.reset();
 
@@ -585,6 +588,7 @@ Device::~Device()
 #endif
         deviceData->pipelineCache.close();
         deviceData->recycler->close();
+        if (deviceData->copyRecycler) deviceData->copyRecycler->close();
         vkDestroyDevice(deviceData->device, nullptr);
         delete deviceData;
     }
@@ -1044,11 +1048,40 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // A second queue to present on, where there is one: DeviceData::presentQueue.
     const uint32_t queueCount = std::min(queueFamilies[queueFamilyIndex].queueCount, 2u);
     const float priority[2] = {1.0f, 1.0f};
-    VkDeviceQueueCreateInfo queueCreateInfo{};
+    // For uploadAsync(), a family that can only copy: a discrete GPU's DMA
+    // engine. Others would share the GPU's time with the rendering.
+    // CAMPELLO_GPU_COPY_QUEUE=0: none; =1: also a third queue of our family,
+    // to test on a GPU without.
+    int copyFamily = -1;
+    uint32_t copyQueueIndex = 0;
+    const char *copySetting = getenv("CAMPELLO_GPU_COPY_QUEUE");
+    if (!copySetting || strcmp(copySetting, "0") != 0) {
+        for (uint32_t i = 0; i < queueFamilyCount && copyFamily < 0; ++i) {
+            const VkQueueFlags f = queueFamilies[i].queueFlags;
+            if ((f & VK_QUEUE_TRANSFER_BIT) && !(f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                                                      0x20 /* VIDEO_DECODE */ | 0x40 /* VIDEO_ENCODE */)))
+                copyFamily = (int)i;
+        }
+        if (copyFamily < 0 && copySetting && strcmp(copySetting, "1") == 0 &&
+            queueFamilies[queueFamilyIndex].queueCount > 2) {
+            copyFamily     = queueFamilyIndex;
+            copyQueueIndex = 2;
+        }
+    }
+    const float copyPriority[3] = {1.0f, 1.0f, 1.0f};
+    VkDeviceQueueCreateInfo queueCreateInfos[2]{};
+    VkDeviceQueueCreateInfo &queueCreateInfo = queueCreateInfos[0];
     queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueCreateInfo.queueFamilyIndex = queueFamilyIndex;
-    queueCreateInfo.queueCount = queueCount;
-    queueCreateInfo.pQueuePriorities = priority;
+    queueCreateInfo.queueCount = copyQueueIndex ? 3 : queueCount;
+    queueCreateInfo.pQueuePriorities = copyQueueIndex ? copyPriority : priority;
+    const bool ownCopyFamily = copyFamily >= 0 && copyFamily != queueFamilyIndex;
+    if (ownCopyFamily) {
+        queueCreateInfos[1].sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queueCreateInfos[1].queueFamilyIndex = (uint32_t)copyFamily;
+        queueCreateInfos[1].queueCount       = 1;
+        queueCreateInfos[1].pQueuePriorities = copyPriority;
+    }
 
     // Build the pNext feature chain.
     // Dynamic rendering must always be explicitly enabled (core or extension).
@@ -1123,8 +1156,8 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     } else {
         createInfo.pNext = chainTail;
     }
-    createInfo.pQueueCreateInfos = &queueCreateInfo;
-    createInfo.queueCreateInfoCount = 1;
+    createInfo.pQueueCreateInfos = queueCreateInfos;
+    createInfo.queueCreateInfoCount = ownCopyFamily ? 2 : 1;
     createInfo.pEnabledFeatures = &deviceFeatures;
     createInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
     createInfo.ppEnabledExtensionNames = deviceExtensions.empty() ? nullptr : deviceExtensions.data();
@@ -1404,6 +1437,13 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->transfers.init(deviceData->device, deviceData->graphicsQueue,
                                deviceData->memoryProperties, &deviceData->gpu_mutex,
                                deviceData->recycler);
+    if (copyFamily >= 0) {
+        vkGetDeviceQueue(toReturn, (uint32_t)copyFamily, copyQueueIndex, &deviceData->copyQueue);
+        deviceData->copyQueueFamily = (uint32_t)copyFamily;
+        deviceData->copyRecycler    = std::make_shared<Recycler>(toReturn, (uint32_t)copyFamily);
+        deviceData->copyTransfers.init(toReturn, deviceData->copyQueue, deviceData->memoryProperties, &deviceData->copyMutex,
+                                deviceData->copyRecycler);
+    }
 
     return std::shared_ptr<Device>(new Device(deviceData));
 }
@@ -1561,7 +1601,8 @@ std::shared_ptr<Texture> Device::createTexture(
     auto toReturn = new TextureHandle();
     toReturn->device         = deviceData->device;
     toReturn->physicalDevice = deviceData->physicalDevice;
-    toReturn->uploadSize     = bufferSize;
+    for (const auto& m : detail::mipsIn(UINT64_MAX, pixelFormat, width, height, extDepth, mipLevels))
+        toReturn->uploadSize += m.bytes;
     toReturn->image          = image;
     toReturn->imageMemory    = imageMemory;
     toReturn->defaultView    = defaultView;
@@ -1994,7 +2035,25 @@ VulkanBufferHandle *systems::leal::campello_gpu::createBufferHandle(DeviceData *
     allocInfo.allocationSize = bufferRequirements.size;
     allocInfo.memoryTypeIndex = memoryType;
     VkDeviceMemory memoryHandle;
-    if (vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle) != VK_SUCCESS)
+    VkResult allocated = vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle);
+    // On a discrete GPU, the device-local memory the CPU sees can be a small
+    // window (256 MB without resizable BAR), and device-local memory runs out
+    // before the system's: any other type the buffer can use, in that order.
+    for (const VkMemoryPropertyFlags wanted : {(VkMemoryPropertyFlags)VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                               (VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)}) {
+        const uint32_t failedHeap = memProperties.memoryTypes[memoryType].heapIndex;
+        for (uint32_t i = 0; i < memProperties.memoryTypeCount && allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY; ++i) {
+            const VkMemoryType& type = memProperties.memoryTypes[i];
+            if (!(bufferRequirements.memoryTypeBits & (1u << i)) || type.heapIndex == failedHeap ||
+                (type.propertyFlags & wanted) != wanted ||
+                (needsHostVisible && !(type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) continue;
+            allocInfo.memoryTypeIndex = i;
+            allocated = vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle);
+            if (allocated == VK_SUCCESS) memoryType = i;
+        }
+    }
+    if (allocated != VK_SUCCESS)
     {
         vkDestroyBuffer(deviceData->device, bufferHandle, nullptr);
         return nullptr;
@@ -2064,7 +2123,11 @@ void* Device::getNativeHandle() {
 }
 
 void* Device::getNativeQueueHandle() {
-    return native ? static_cast<void*>(static_cast<DeviceData *>(native)->graphicsQueue) : nullptr;
+    if (!native) return nullptr;
+    auto deviceData = static_cast<DeviceData *>(native);
+    std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+    deviceData->transfers.flush();
+    return static_cast<void*>(deviceData->graphicsQueue);
 }
 
 std::set<Feature> Device::getFeatures()
@@ -3096,6 +3159,19 @@ std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
 
 size_t Device::processEvents() {
     auto deviceData = (DeviceData *)this->native;
+    {
+        // Uploads that no submit() followed. Not if another thread is
+        // submitting: it takes them along.
+        std::unique_lock<std::mutex> lock(deviceData->gpu_mutex, std::try_to_lock);
+        if (lock) deviceData->transfers.flush();
+    }
+    if (deviceData->hasCopyQueue()) {
+        {
+            std::lock_guard<std::mutex> lock(deviceData->copyMutex);
+            deviceData->copyTransfers.flush();
+        }
+        deviceData->copyTransfers.collect();
+    }
     const size_t delivered = deviceData->events.process();
     deviceData->transfers.collect();
     deviceData->pipelineCache.tick();
@@ -3848,18 +3924,28 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     };
     {
         std::unique_lock<std::mutex> queueLock(deviceData->gpu_mutex);
+        // Uploads since the last submission go ahead, in the same call. A
+        // batch of their own: they don't wait for the frame's semaphores.
+        auto uploads = deviceData->transfers.takeUploads();
+        VkSubmitInfo batches[2] = {{}, submitInfo};
+        if (uploads) {
+            batches[0].sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            batches[0].commandBufferCount = 1;
+            batches[0].pCommandBuffers    = &uploads->buffer;
+        }
         const VkResult submitResult = done
-            ? vkQueueSubmit(deviceData->graphicsQueue, 1, &submitInfo, done->fence)
+            ? vkQueueSubmit(deviceData->graphicsQueue, uploads ? 2 : 1, uploads ? batches : batches + 1, done->fence)
             : VK_ERROR_OUT_OF_HOST_MEMORY;
         tellCaller(submitResult);
         if (submitResult != VK_SUCCESS) {
+            deviceData->transfers.submitFailed();
             reportSubmitFailure(submitResult);
             surfaceSubmitFailed(surfacePresents);
             queueLock.unlock();
             deviceData->endRecording(cbHandle->recording, cbHandle->lane, cbHandle->holdsFrameLock);
             return;
         }
-        cbHandle->serial = deviceData->transfers.submittedFrame(done);
+        cbHandle->serial = deviceData->transfers.submittedFrame(done, std::move(uploads));
         if (cbHandle->hasSwapchain && cbHandle->currentImageIndex < deviceData->imagesInFlight.size())
             deviceData->imagesInFlight[cbHandle->currentImageIndex] = done;
         for (auto &written : cbHandle->copiedInto) *written = cbHandle->serial;
@@ -3936,6 +4022,7 @@ std::shared_ptr<Fence> Device::createFence() {
 
 void Device::waitForIdle() {
     auto deviceData = (DeviceData *)this->native;
+    if (deviceData->hasCopyQueue()) deviceData->copyTransfers.waitForAll("Device::waitForIdle");
     deviceData->transfers.waitForAll("Device::waitForIdle");
 }
 

@@ -48,6 +48,7 @@ std::shared_ptr<ComputePassEncoder> CommandEncoder::beginComputePass() {
     auto* ph          = new ComputePassEncoderHandle();
     ph->cmdList       = h->cmdList;
     ph->deviceData    = h->deviceData;
+    ph->bufferStates  = h->bufferStates;
     return std::shared_ptr<ComputePassEncoder>(new ComputePassEncoder(ph));
 }
 
@@ -179,6 +180,7 @@ std::shared_ptr<RenderPassEncoder> CommandEncoder::beginRenderPass(
     auto* ph        = new RenderPassEncoderHandle();
     ph->cmdList     = list;
     ph->deviceData  = h->deviceData;
+    ph->bufferStates = h->bufferStates;
     ph->colorAttachmentTextures = std::move(colorAttachmentTextures);
     ph->resolveTargets          = std::move(resolveTargets);
     ph->sampledDepthTexture     = sampledDepthTexture;
@@ -195,10 +197,20 @@ void CommandEncoder::clearBuffer(std::shared_ptr<Buffer> buffer,
     if (!native || !buffer || !buffer->native) return;
     auto* h   = static_cast<CommandEncoderHandle*>(native);
     auto* bh  = static_cast<BufferHandle*>(buffer->native);
-    // Zero-fill via memset on the persistently-mapped upload buffer.
-    if (bh->mapped)
-        std::memset(static_cast<uint8_t*>(bh->mapped) + offset, 0,
-                    std::min(size, bh->size - offset));
+    if (offset >= bh->size) return;
+    size = (std::min)(size, bh->size - offset);
+    using Memory = DeviceData::BufferMemory;
+    if (bh->memory == Memory::upload || bh->memory == Memory::readback) {
+        // The GPU can't write it out of order with the CPU's own writes.
+        if (bh->mapped) std::memset(static_cast<uint8_t*>(bh->mapped) + offset, 0, size);
+        return;
+    }
+    ID3D12Resource* zeros = h->deviceData->zeroBuffer();
+    if (!zeros) return;
+    h->bufferStates->beforeCopy(h->cmdList, bh);
+    for (uint64_t done = 0; done < size; done += DeviceData::kZeroBytes)
+        h->cmdList->CopyBufferRegion(bh->resource, offset + done, zeros, 0, (std::min)(size - done, DeviceData::kZeroBytes));
+    h->bufferStates->afterCopy(h->cmdList, bh, D3D12_RESOURCE_STATE_COPY_DEST);
 }
 
 void CommandEncoder::copyBufferToBuffer(
@@ -210,8 +222,12 @@ void CommandEncoder::copyBufferToBuffer(
     auto* h    = static_cast<CommandEncoderHandle*>(native);
     auto* src  = static_cast<BufferHandle*>(source->native);
     auto* dst  = static_cast<BufferHandle*>(destination->native);
+    h->bufferStates->beforeCopy(h->cmdList, src);
+    h->bufferStates->beforeCopy(h->cmdList, dst);
     h->cmdList->CopyBufferRegion(dst->resource, destinationOffset,
                                   src->resource, sourceOffset, size);
+    if (src != dst) h->bufferStates->afterCopy(h->cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    h->bufferStates->afterCopy(h->cmdList, dst, D3D12_RESOURCE_STATE_COPY_DEST);
     if (dst->lastCopy) h->copiedInto.push_back(dst->lastCopy);
 }
 
@@ -367,9 +383,11 @@ void CommandEncoder::copyBufferToTexture(
 
     transitionSubresource(h->cmdList, dst->resource, subresource,
                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    h->bufferStates->beforeCopy(h->cmdList, src);
     copyBufferTexture(h, true, src->resource, sourceOffset,
                       bytesPerRow > 0 ? bytesPerRow : rowSizeInBytes,   // 0: tightly packed
                       footprint.Footprint, numRows, rowSizeInBytes, dstLoc, 0, 0);
+    h->bufferStates->afterCopy(h->cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transitionSubresource(h->cmdList, dst->resource, subresource,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
@@ -419,8 +437,10 @@ void CommandEncoder::copyBufferToTextureRegion(
 
     transitionSubresource(h->cmdList, dst->resource, subresource,
                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    h->bufferStates->beforeCopy(h->cmdList, src);
     copyBufferTexture(h, true, src->resource, sourceOffset, bytesPerRow,
                       footprint.Footprint, numRows, rowSizeInBytes, dstLoc, x, y);
+    h->bufferStates->afterCopy(h->cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transitionSubresource(h->cmdList, dst->resource, subresource,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
@@ -460,9 +480,11 @@ void CommandEncoder::copyTextureToBuffer(
     transitionSubresource(h->cmdList, src->resource, subresource,
                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (dst->lastCopy) h->copiedInto.push_back(dst->lastCopy);
+    h->bufferStates->beforeCopy(h->cmdList, dst);
     copyBufferTexture(h, false, dst->resource, destinationOffset,
                       bytesPerRow > 0 ? bytesPerRow : rowSizeInBytes,   // 0: tightly packed
                       footprint.Footprint, numRows, rowSizeInBytes, srcLoc, 0, 0);
+    h->bufferStates->afterCopy(h->cmdList, dst, D3D12_RESOURCE_STATE_COPY_DEST);
     transitionSubresource(h->cmdList, src->resource, subresource,
                           D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 }
