@@ -30,12 +30,14 @@ std::shared_ptr<RenderPassEncoder> CommandEncoder::beginRenderPass(const BeginRe
     MetalAutoreleasePool pool;
     auto *cmdBuffer = static_cast<MTL::CommandBuffer *>(native);
     auto *passDesc  = MTL::RenderPassDescriptor::alloc()->init();
+    bool  attached  = false;
 
     for (size_t i = 0; i < descriptor.colorAttachments.size(); i++) {
         const auto &ca  = descriptor.colorAttachments[i];
         auto       *att = passDesc->colorAttachments()->object(i);
         if (ca.view) {
             att->setTexture(static_cast<MTL::Texture *>(ca.view->native));
+            attached = true;
         }
         if (ca.resolveTarget) {
             att->setResolveTexture(static_cast<MTL::Texture *>(ca.resolveTarget->native));
@@ -57,6 +59,7 @@ std::shared_ptr<RenderPassEncoder> CommandEncoder::beginRenderPass(const BeginRe
 
             auto *depthAtt = passDesc->depthAttachment();
             depthAtt->setTexture(mtlTex);
+            attached = true;
             depthAtt->setLoadAction(dsa.depthLoadOp == LoadOp::clear
                 ? MTL::LoadActionClear : MTL::LoadActionLoad);
             depthAtt->setStoreAction(dsa.depthStoreOp == StoreOp::store
@@ -77,6 +80,26 @@ std::shared_ptr<RenderPassEncoder> CommandEncoder::beginRenderPass(const BeginRe
                 stencilAtt->setClearStencil(dsa.stencilClearValue);
             }
         }
+    }
+
+    // Without attachments an Apple GPU makes no encoder unless it's told the
+    // size of the pass: 1x1, as on Vulkan. Before the A11 there is no such
+    // pass at all: it gets a texture nobody sees.
+    auto *dev = cmdBuffer->device();
+    if (!attached && dev->supportsFamily(MTL::GPUFamilyApple4)) {
+        passDesc->setRenderTargetWidth(1);
+        passDesc->setRenderTargetHeight(1);
+        passDesc->setDefaultRasterSampleCount(1);
+    } else if (!attached && dev->supportsFamily(MTL::GPUFamilyApple1)) {
+        auto *texDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA8Unorm, 1, 1, false);
+        texDesc->setStorageMode(MTL::StorageModePrivate);
+        texDesc->setUsage(MTL::TextureUsageRenderTarget);
+        auto *dummy = dev->newTexture(texDesc);
+        auto *att   = passDesc->colorAttachments()->object(0);
+        att->setTexture(dummy);
+        att->setLoadAction(MTL::LoadActionDontCare);
+        att->setStoreAction(MTL::StoreActionDontCare);
+        if (dummy) dummy->release();  // the pass holds it
     }
 
     auto *encoder = cmdBuffer->renderCommandEncoder(passDesc);
