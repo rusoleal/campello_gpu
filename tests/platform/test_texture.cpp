@@ -3,6 +3,9 @@
 // Requires a real GPU device (BUILD_INTEGRATION_TESTS=ON).
 // Tests guard against unavailable device creation with GTEST_SKIP().
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <gtest/gtest.h>
 #include "process_events.hpp"
 #if defined(__EMSCRIPTEN__)
@@ -185,6 +188,14 @@ TEST(Texture, CreateCubeTextureDirectly) {
     EXPECT_EQ(tex->getHeight(), 64u);
 }
 
+// Null on an iPhone or iPad before the A11 (it used to abort the process).
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define SKIP_WITHOUT_CUBE_ARRAYS(object) \
+    if (!(object)) GTEST_SKIP() << "No cube arrays on this GPU"
+#else
+#define SKIP_WITHOUT_CUBE_ARRAYS(object) (void)0
+#endif
+
 TEST(Texture, CreateCubeArrayTextureDirectly) {
     auto device = tryCreateDevice();
     if (!device) GTEST_SKIP() << "No device on this platform";
@@ -193,6 +204,7 @@ TEST(Texture, CreateCubeArrayTextureDirectly) {
         TextureType::ttCubeArray, PixelFormat::rgba8unorm,
         64, 64, 12, 1, 1,
         TextureUsage::textureBinding);
+    SKIP_WITHOUT_CUBE_ARRAYS(tex);
     ASSERT_NE(tex, nullptr);
     EXPECT_EQ(tex->getDimension(), TextureType::ttCubeArray);
 }
@@ -234,6 +246,7 @@ TEST(Texture, CreateCubeArrayViewFrom2DArray) {
         Aspect::all,
         0, 0,           // baseArrayLayer, baseMipLevel
         TextureType::ttCubeArray);
+    SKIP_WITHOUT_CUBE_ARRAYS(view);
     EXPECT_NE(view, nullptr);
 }
 

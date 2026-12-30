@@ -466,7 +466,8 @@ namespace systems::leal::campello_gpu
          * @param samples    MSAA sample count (1 = no multisampling).
          * @param usageMode  Bitfield of `TextureUsage` flags declaring how the texture
          *                   will be used (render target, sampled, storage, copy, etc.).
-         * @return A new `Texture`, or `nullptr` on failure.
+         * @return A new `Texture`, or `nullptr` on failure, as for a cube array
+         *         on an Apple GPU before the A11, which has none.
          */
         std::shared_ptr<Texture> createTexture(
             TextureType type, PixelFormat pixelFormat,

@@ -228,15 +228,24 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> adapter, v
 std::vector<std::shared_ptr<Adapter>> Device::getAdapters() {
     MetalAutoreleasePool pool;
     std::vector<std::shared_ptr<Adapter>> toReturn;
-    auto *devices = MTL::CopyAllDevices();
-    for (NS::UInteger i = 0; i < devices->count(); ++i) {
-        auto *mtlDevice = static_cast<MTL::Device *>(devices->object(i));
-        mtlDevice->retain();
+    auto add = [&](MTL::Device *retained) {
         Adapter *adapter = new Adapter();
-        adapter->native = mtlDevice;
+        adapter->native = retained;
         toReturn.push_back(std::shared_ptr<Adapter>(adapter));
+    };
+    // Null in an app that also runs on iOS before 18, which can't list devices.
+    if (auto *devices = MTL::CopyAllDevices()) {
+        for (NS::UInteger i = 0; i < devices->count(); ++i) {
+            auto *mtlDevice = static_cast<MTL::Device *>(devices->object(i));
+            mtlDevice->retain();
+            add(mtlDevice);
+        }
+        devices->release();
     }
-    devices->release();
+    if (toReturn.empty()) {
+        // An iPhone or iPad has one GPU: this one.
+        if (auto *mtlDevice = MTL::CreateSystemDefaultDevice()) add(mtlDevice);
+    }
     return toReturn;
 }
 
@@ -566,6 +575,8 @@ std::shared_ptr<Texture> Device::createTexture(
 
     MetalAutoreleasePool pool;
     auto *dev = static_cast<MetalDeviceData *>(native)->device;
+    // Metal aborts the process otherwise.
+    if (type == TextureType::ttCubeArray && !supportsCubeArrays(dev)) return nullptr;
     auto *pTextureDesc = MTL::TextureDescriptor::alloc()->init();
     pTextureDesc->setWidth(width);
     pTextureDesc->setHeight(height);

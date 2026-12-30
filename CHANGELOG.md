@@ -23,6 +23,12 @@ All notable changes to campello_gpu are documented here.
 
 Tests: `Uploads.*`, `UploadBuffers.*`.
 
+### Fixed (iPhone and iPad)
+- **`Device::getAdapters()` was empty** in an app whose minimum iOS version is below 18, on any device. It has the GPU now.
+- **A render pass without attachments was null** on Apple GPUs. It is 1x1 now, as on Vulkan.
+- **Drawing without a pipeline crashed** on an A10. Such a draw does nothing now, as on Vulkan.
+- **Creating a cube array texture aborted the app** on GPUs before the A11, which don't have them. `createTexture()` and `createView()` return null there.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

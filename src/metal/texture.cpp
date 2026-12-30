@@ -246,6 +246,9 @@ std::shared_ptr<TextureView> Texture::createView(
                                   ? (tex->arrayLength() - baseArrayLayer)
                                   : arrayLayerCount;
 
+    // Metal aborts the process otherwise.
+    if (dimension == TextureType::ttCubeArray && !supportsCubeArrays(tex->device())) return nullptr;
+
     MTL::TextureType mtlType;
     switch (dimension) {
         case TextureType::tt1d:       mtlType = MTL::TextureType1D;       break;
