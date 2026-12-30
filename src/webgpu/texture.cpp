@@ -284,3 +284,11 @@ TextureUsage Texture::getUsage() {
     auto* handle = static_cast<TextureHandle*>(native);
     return handle->usage;
 }
+
+// One queue: what is submitted from now on sees it.
+void Texture::uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length,
+                          std::function<void(bool)> callback) {
+    const bool uploaded = upload(mipLevel, arrayLayer, data, length);
+    if (auto* d = static_cast<TextureHandle*>(native)->deviceData)
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) { if (callback) callback(ok && uploaded); });
+}

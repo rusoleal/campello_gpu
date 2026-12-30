@@ -24,6 +24,8 @@ namespace systems::leal::campello_gpu {
         /// Tracked layout for barrier transitions. Atomic: sampled by one
         /// thread's recording while another's draws other textures or uploads.
         std::atomic<VkImageLayout> currentLayout;
+        /// Transfers' serial of the last upload(), for uploadAsync().
+        std::atomic<uint64_t>  lastUpload{0};
         uint32_t               width;
         uint32_t               height;
         uint32_t               depth;

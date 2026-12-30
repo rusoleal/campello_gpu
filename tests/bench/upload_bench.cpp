@@ -2,7 +2,11 @@
 // every desktop and mobile backend: the frame's GPU work is mipmap generation.
 //   upload_bench [frames=60] [repeats=5]
 // "frame" is the time per frame with 3 in flight; "calls" is how long the
-// upload calls hold their thread, per frame. Medians.
+// upload calls hold their thread, per frame; "arrives" how long uploadAsync()
+// takes to call back. Medians.
+// uploadAsync() uses the copy queue of a discrete GPU. To see what that does,
+// compare with CAMPELLO_GPU_COPY_QUEUE=0 in the environment (=1 asks for one
+// on an integrated GPU).
 
 #include <algorithm>
 #include <chrono>
@@ -57,6 +61,7 @@ int main(int argc, char** argv) {
     };
     // About 10 ms of GPU work per frame, whatever the GPU.
     int work = 1;
+    for (int i = 0; i < 3; ++i) { drawFrame(0, 8); fences[0]->wait(); }  // first use is slower
     for (; work < 4096; work *= 2) {
         const double t = now();
         for (int i = 0; i < 2; ++i) { drawFrame(0, work); fences[0]->wait(); }
@@ -85,6 +90,26 @@ int main(int argc, char** argv) {
             {"upload(), sampled textures", [&](int slot) { for (int i = 0; i < load.count; ++i) targets[0][slot][i]->upload(0, bytes, &pixels[bytes * i]); }},
             {"upload(), render targets",   [&](int slot) { for (int i = 0; i < load.count; ++i) targets[1][slot][i]->upload(0, bytes, &pixels[bytes * i]); }},
         };
+        // Sets of textures no upload is on its way to. With none left, that
+        // frame uploads nothing: the queue can't keep up.
+        constexpr int kSets = 8;
+        std::vector<std::shared_ptr<Texture>> sets[kSets];
+        int onTheirWay[kSets] = {}, skipped = 0;
+        for (auto& set : sets) for (int i = 0; i < load.count; ++i)
+            set.push_back(device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, load.side, load.side, 1, 1, 1,
+                usages({TextureUsage::textureBinding, TextureUsage::copyDst})));
+        std::vector<double> arrival;
+        modes.push_back({"uploadAsync()", [&](int) {
+            int s = 0;
+            while (s < kSets && onTheirWay[s] > 0) ++s;
+            if (s == kSets) { ++skipped; return; }
+            onTheirWay[s] = load.count;
+            const double begun = now();
+            for (int i = 0; i < load.count; ++i)
+                sets[s][i]->uploadAsync(0, 0, &pixels[bytes * i], bytes, [&, s, begun](bool) {
+                    if (--onTheirWay[s] == 0) arrival.push_back(now() - begun);
+                });
+        }});
         std::vector<std::vector<double>> total(modes.size()), calls(modes.size());
         for (int r = 0; r <= repeats; ++r) {
             for (size_t k = 0; k < modes.size(); ++k) {
@@ -102,8 +127,11 @@ int main(int argc, char** argv) {
                     device->processEvents();
                 }
                 for (auto& f : fences) f->wait();
+                const double end = now();
+                device->waitForIdle();
+                device->processEvents();
                 if (r == 0) continue;  // warm-up
-                total[m].push_back((now() - start) / frames);
+                total[m].push_back((end - start) / frames);
                 calls[m].push_back(spent / frames);
             }
         }
@@ -112,6 +140,9 @@ int main(int argc, char** argv) {
             printf("  %-28s frame %6.2f ms  (+%5.2f)  calls %6.2f ms\n", modes[m].first, frame,
                    frame - median(total[0]), median(calls[m]));
         }
+        if (!arrival.empty()) printf("  uploadAsync() arrives after %.2f ms", median(arrival));
+        if (skipped) printf(", %d frames without uploads", skipped);
+        printf("\n");
         fflush(stdout);
     }
     return 0;

@@ -100,6 +100,7 @@ static bool uploadMips(TextureHandle *handle, const std::vector<detail::MipLayou
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
         handle->currentLayout = after;
     });
+    if (serial) handle->lastUpload = serial;
     d->transfers.release(staging, serial);
     return serial != 0;
 }
@@ -334,4 +335,68 @@ void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, 
                       ok = ok && readback && readHostVisible(readback.get(), 0, length, data);
                       if (callback) callback(ok);
                   });
+}
+
+void Texture::uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length,
+                          std::function<void(bool)> callback) {
+    auto handle = (TextureHandle *)native;
+    DeviceData *d = handle->deviceData;
+    const bool valid = data && handle->uploadSize != 0 && mipLevel < handle->mipLevels && arrayLayer < handle->arrayLayers;
+    const auto mip = detail::mipLayout(handle->pixelFormat, handle->width, handle->height, depthOf(handle), mipLevel);
+    // An earlier upload() still to run may move every mip to another layout.
+    const bool copyQueue = valid && length >= mip.bytes && d->hasCopyQueue() && d->transfers.isDone(handle->lastUpload);
+    if (!copyQueue) {
+        const bool uploaded = valid && upload(mipLevel, arrayLayer, data, length);
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) {
+            if (callback) callback(ok && uploaded);
+        });
+        return;
+    }
+
+    // Released by the copy queue's family, acquired by the graphics one: the
+    // same barrier on both. In one family it's an ordinary one, only once.
+    const bool families = d->copyQueueFamily != d->queueFamilyIndex;
+    VkImageMemoryBarrier handOver{};
+    handOver.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    handOver.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    handOver.newLayout           = layoutAfterCopy(handle);
+    handOver.srcQueueFamilyIndex = families ? d->copyQueueFamily : VK_QUEUE_FAMILY_IGNORED;
+    handOver.dstQueueFamilyIndex = families ? d->queueFamilyIndex : VK_QUEUE_FAMILY_IGNORED;
+    handOver.image               = handle->image;
+    handOver.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1, arrayLayer, 1 };
+
+    uint64_t serial = 0;
+    d->copyTransfers.collect();
+    if (Transfers::Staging staging = d->copyTransfers.reserve(mip.bytes)) {
+        memcpy(staging.data, data, mip.bytes);
+        std::lock_guard<std::mutex> lock(d->copyMutex);
+        serial = d->copyTransfers.record(mip.bytes, [&](VkCommandBuffer cmd) {
+            VkImageMemoryBarrier begin = handOver;  // contents discarded, so no ownership to acquire
+            begin.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
+            begin.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            begin.srcQueueFamilyIndex = begin.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            begin.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &begin);
+            VkBufferImageCopy region{};  // row length and height 0: tightly packed
+            region.bufferOffset     = staging.offset;
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, arrayLayer, 1 };
+            region.imageExtent      = { mip.width, mip.height, mip.depth };
+            vkCmdCopyBufferToImage(cmd, staging.block->buffer, handle->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   1, &region);
+            VkImageMemoryBarrier release = handOver;
+            release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &release);
+        });
+        d->copyTransfers.release(staging, serial);
+    }
+    d->whenCopied(serial, [self = shared_from_this(), handle, handOver, families](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier acquire = handOver;
+        if (!families) acquire.oldLayout = acquire.newLayout;  // it has it already
+        acquire.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &acquire);
+        handle->currentLayout = acquire.newLayout;
+    }, [callback = std::move(callback)](bool ok) { if (callback) callback(ok); });
 }

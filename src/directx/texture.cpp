@@ -179,9 +179,10 @@ std::shared_ptr<TextureView> Texture::createView(
 }
 
 // Copies `mips`, one after the other in `data`, into `layer` from `firstMip`.
-static bool uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& mips, uint32_t firstMip,
-                       uint32_t layer, const void* data) {
-    if (!h->device || !h->deviceData || !h->resource || mips.empty()) return false;
+// `to`: the device's transfers or its copies. The copy's serial there, 0 on failure.
+static UINT64 uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& mips, uint32_t firstMip,
+                         uint32_t layer, const void* data, TransferQueue& to) {
+    if (!h->device || !h->deviceData || !h->resource || mips.empty()) return 0;
     const D3D12_RESOURCE_DESC texDesc = h->resource->GetDesc();
     const UINT first = CalcSubresource(firstMip, layer, 0, texDesc.MipLevels,
                                        texDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : texDesc.DepthOrArraySize);
@@ -189,9 +190,10 @@ static bool uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& m
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
     UINT64 totalBytes = 0;
     h->device->GetCopyableFootprints(&texDesc, first, count, 0, footprints.data(), nullptr, nullptr, &totalBytes);
-    if (totalBytes == 0 || totalBytes == UINT64_MAX) return false;
+    if (totalBytes == 0 || totalBytes == UINT64_MAX) return 0;
 
-    return h->deviceData->upload(totalBytes, [&](uint8_t* mapped) {
+    const bool copyQueue = to.type == D3D12_COMMAND_LIST_TYPE_COPY;
+    const UINT64 serial = to.upload(totalBytes, [&](uint8_t* mapped) {
         // Row by row: D3D12's rows are 256 bytes aligned.
         auto* src = static_cast<const uint8_t*>(data);
         for (UINT i = 0; i < count; ++i) {
@@ -216,8 +218,13 @@ static bool uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& m
         barrier.Transition.pResource   = h->resource;
         barrier.Transition.StateBefore = h->currentState;
         barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        list->ResourceBarrier(1, &barrier);
+        // From COMMON only what is written: uploadAsync() may be writing
+        // others. On a copy queue COMMON is promoted, and comes back by itself.
+        const bool all = barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON;
+        std::vector<D3D12_RESOURCE_BARRIER> barriers(all ? 1 : count, barrier);
+        for (UINT i = 0; i < barriers.size(); ++i)
+            barriers[i].Transition.Subresource = all ? D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES : first + i;
+        if (!copyQueue) list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
         for (UINT i = 0; i < count; ++i) {
             D3D12_TEXTURE_COPY_LOCATION dst = {};
@@ -238,11 +245,16 @@ static bool uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& m
         // beginRenderPass()) would transition it starting from the stale
         // pre-upload() state, hitting the same before-state mismatch this
         // function just avoided.
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
-        list->ResourceBarrier(1, &barrier);
+        if (copyQueue) return;
+        for (auto& b : barriers) {
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        }
+        list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         h->currentState = D3D12_RESOURCE_STATE_COMMON;
     });
+    if (serial && !copyQueue) h->lastUpload = serial;
+    return serial;
 }
 
 static uint32_t depthOf(const TextureHandle* h) { return h->dimension == TextureType::tt3d ? h->depthOrLayers : 1; }
@@ -250,7 +262,8 @@ static uint32_t depthOf(const TextureHandle* h) { return h->dimension == Texture
 bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
     if (!native || !data) return false;
     auto* h = static_cast<TextureHandle*>(native);
-    return uploadMips(h, detail::mipsIn(length, h->format, h->width, h->height, depthOf(h), h->mipLevels), 0, 0, data);
+    return uploadMips(h, detail::mipsIn(length, h->format, h->width, h->height, depthOf(h), h->mipLevels), 0, 0, data,
+                      h->deviceData->transfers) != 0;
 }
 
 bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length) {
@@ -259,7 +272,7 @@ bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void* data, u
     const uint32_t layers = h->dimension == TextureType::tt3d ? 1 : h->depthOrLayers;
     if (mipLevel >= h->mipLevels || arrayLayer >= layers) return false;
     const auto mip = detail::mipLayout(h->format, h->width, h->height, depthOf(h), mipLevel);
-    return mip.bytes != 0 && length >= mip.bytes && uploadMips(h, {mip}, mipLevel, arrayLayer, data);
+    return mip.bytes != 0 && length >= mip.bytes && uploadMips(h, {mip}, mipLevel, arrayLayer, data, h->deviceData->transfers) != 0;
 }
 
 uint32_t    Texture::getDepthOrarrayLayers() {
@@ -329,7 +342,7 @@ TextureRead startRead(TextureHandle* h, uint32_t mipLevel, uint32_t arrayLayer) 
     h->device->GetCopyableFootprints(&texDesc, subresource, 1, 0,
         &r.footprint, &r.numRows, &r.rowSizeInBytes, &r.totalBytes);
     const auto& footprint = r.footprint;
-    r.readback = h->deviceData->readBack(r.totalBytes, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* readbackBuf) {
+    r.readback = h->deviceData->transfers.readBack(r.totalBytes, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* readbackBuf) {
         // Transition texture to COPY_SOURCE from whatever it's actually in right
         // now -- hardcoding COMMON here was wrong for any texture that had just
         // been rendered into (RenderPassEncoder::end() leaves those in
@@ -383,7 +396,7 @@ bool Texture::download(uint32_t mipLevel, uint32_t arrayLayer, void *data, uint6
     if (!h->device || !h->deviceData) return false;
     TextureRead r = startRead(h, mipLevel, arrayLayer);
     if (!r.readback) return false;
-    h->deviceData->waitForTransfer(r.readback->serial, "Texture::download");
+    h->deviceData->transfers.waitFor(r.readback->serial, "Texture::download");
     return r.copyTo(data, length);
 }
 
@@ -393,9 +406,33 @@ void Texture::downloadAsync(uint32_t mipLevel, uint32_t arrayLayer, void* data, 
     DeviceData* d = h->deviceData;
     TextureRead r;
     if (data && length > 0) r = startRead(h, mipLevel, arrayLayer);
-    d->events.add([d, r] { return !r.readback || d->isTransferDone(r.readback->serial); },
+    d->events.add([d, r] { return !r.readback || d->transfers.isDone(r.readback->serial); },
                   [r, data, length, callback = std::move(callback)](bool ok) {
                       ok = ok && r.readback && r.copyTo(data, length);
                       if (callback) callback(ok);
+                  });
+}
+
+void Texture::uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length,
+                          std::function<void(bool)> callback) {
+    auto* h = static_cast<TextureHandle*>(native);
+    DeviceData* d = h->deviceData;
+    const uint32_t layers = h->dimension == TextureType::tt3d ? 1 : h->depthOrLayers;
+    const auto mip = detail::mipLayout(h->format, h->width, h->height, depthOf(h), mipLevel);
+    const bool valid = data && mipLevel < h->mipLevels && arrayLayer < layers && mip.bytes != 0 && length >= mip.bytes;
+    // A copy queue takes textures in COMMON only, and an earlier upload()
+    // still to run may be about to move it there.
+    if (!valid || !d->copyTransfers.fence || h->currentState != D3D12_RESOURCE_STATE_COMMON ||
+        !d->transfers.isDone(h->lastUpload)) {
+        const bool uploaded = valid && upload(mipLevel, arrayLayer, data, length);
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) {
+            if (callback) callback(ok && uploaded);
+        });
+        return;
+    }
+    const UINT64 serial = uploadMips(h, {mip}, mipLevel, arrayLayer, data, d->copyTransfers);
+    d->events.add([d, serial] { return d->copyTransfers.isDone(serial); },
+                  [self = shared_from_this(), serial, callback = std::move(callback)](bool ok) {
+                      if (callback) callback(ok && serial != 0);
                   });
 }

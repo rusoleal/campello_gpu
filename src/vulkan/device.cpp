@@ -533,6 +533,7 @@ Device::~Device()
             g_wayland_device = nullptr;
 
         // Wait for all GPU work to finish before tearing down.
+        if (deviceData->hasCopyQueue()) deviceData->copyTransfers.waitForAll("Device::~Device");
         deviceData->transfers.waitForAll("Device::~Device");
         vkDeviceWaitIdle(deviceData->device);
 
@@ -542,6 +543,7 @@ Device::~Device()
         for (auto& lane : deviceData->lanes)
             for (auto& slot : lane->slots) slot.commands.reset();
         deviceData->transfers.shutdown();
+        if (deviceData->hasCopyQueue()) deviceData->copyTransfers.shutdown();
         // After it: a dropped pipeline may hold the last reference to its layout.
         deviceData->alive.reset();
 
@@ -586,6 +588,7 @@ Device::~Device()
 #endif
         deviceData->pipelineCache.close();
         deviceData->recycler->close();
+        if (deviceData->copyRecycler) deviceData->copyRecycler->close();
         vkDestroyDevice(deviceData->device, nullptr);
         delete deviceData;
     }
@@ -1045,11 +1048,40 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // A second queue to present on, where there is one: DeviceData::presentQueue.
     const uint32_t queueCount = std::min(queueFamilies[queueFamilyIndex].queueCount, 2u);
     const float priority[2] = {1.0f, 1.0f};
-    VkDeviceQueueCreateInfo queueCreateInfo{};
+    // For uploadAsync(), a family that can only copy: a discrete GPU's DMA
+    // engine. Others would share the GPU's time with the rendering.
+    // CAMPELLO_GPU_COPY_QUEUE=0: none; =1: also a third queue of our family,
+    // to test on a GPU without.
+    int copyFamily = -1;
+    uint32_t copyQueueIndex = 0;
+    const char *copySetting = getenv("CAMPELLO_GPU_COPY_QUEUE");
+    if (!copySetting || strcmp(copySetting, "0") != 0) {
+        for (uint32_t i = 0; i < queueFamilyCount && copyFamily < 0; ++i) {
+            const VkQueueFlags f = queueFamilies[i].queueFlags;
+            if ((f & VK_QUEUE_TRANSFER_BIT) && !(f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                                                      0x20 /* VIDEO_DECODE */ | 0x40 /* VIDEO_ENCODE */)))
+                copyFamily = (int)i;
+        }
+        if (copyFamily < 0 && copySetting && strcmp(copySetting, "1") == 0 &&
+            queueFamilies[queueFamilyIndex].queueCount > 2) {
+            copyFamily     = queueFamilyIndex;
+            copyQueueIndex = 2;
+        }
+    }
+    const float copyPriority[3] = {1.0f, 1.0f, 1.0f};
+    VkDeviceQueueCreateInfo queueCreateInfos[2]{};
+    VkDeviceQueueCreateInfo &queueCreateInfo = queueCreateInfos[0];
     queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueCreateInfo.queueFamilyIndex = queueFamilyIndex;
-    queueCreateInfo.queueCount = queueCount;
-    queueCreateInfo.pQueuePriorities = priority;
+    queueCreateInfo.queueCount = copyQueueIndex ? 3 : queueCount;
+    queueCreateInfo.pQueuePriorities = copyQueueIndex ? copyPriority : priority;
+    const bool ownCopyFamily = copyFamily >= 0 && copyFamily != queueFamilyIndex;
+    if (ownCopyFamily) {
+        queueCreateInfos[1].sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queueCreateInfos[1].queueFamilyIndex = (uint32_t)copyFamily;
+        queueCreateInfos[1].queueCount       = 1;
+        queueCreateInfos[1].pQueuePriorities = copyPriority;
+    }
 
     // Build the pNext feature chain.
     // Dynamic rendering must always be explicitly enabled (core or extension).
@@ -1124,8 +1156,8 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     } else {
         createInfo.pNext = chainTail;
     }
-    createInfo.pQueueCreateInfos = &queueCreateInfo;
-    createInfo.queueCreateInfoCount = 1;
+    createInfo.pQueueCreateInfos = queueCreateInfos;
+    createInfo.queueCreateInfoCount = ownCopyFamily ? 2 : 1;
     createInfo.pEnabledFeatures = &deviceFeatures;
     createInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
     createInfo.ppEnabledExtensionNames = deviceExtensions.empty() ? nullptr : deviceExtensions.data();
@@ -1405,6 +1437,13 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     deviceData->transfers.init(deviceData->device, deviceData->graphicsQueue,
                                deviceData->memoryProperties, &deviceData->gpu_mutex,
                                deviceData->recycler);
+    if (copyFamily >= 0) {
+        vkGetDeviceQueue(toReturn, (uint32_t)copyFamily, copyQueueIndex, &deviceData->copyQueue);
+        deviceData->copyQueueFamily = (uint32_t)copyFamily;
+        deviceData->copyRecycler    = std::make_shared<Recycler>(toReturn, (uint32_t)copyFamily);
+        deviceData->copyTransfers.init(toReturn, deviceData->copyQueue, deviceData->memoryProperties, &deviceData->copyMutex,
+                                deviceData->copyRecycler);
+    }
 
     return std::shared_ptr<Device>(new Device(deviceData));
 }
@@ -3126,6 +3165,13 @@ size_t Device::processEvents() {
         std::unique_lock<std::mutex> lock(deviceData->gpu_mutex, std::try_to_lock);
         if (lock) deviceData->transfers.flush();
     }
+    if (deviceData->hasCopyQueue()) {
+        {
+            std::lock_guard<std::mutex> lock(deviceData->copyMutex);
+            deviceData->copyTransfers.flush();
+        }
+        deviceData->copyTransfers.collect();
+    }
     const size_t delivered = deviceData->events.process();
     deviceData->transfers.collect();
     deviceData->pipelineCache.tick();
@@ -3976,6 +4022,7 @@ std::shared_ptr<Fence> Device::createFence() {
 
 void Device::waitForIdle() {
     auto deviceData = (DeviceData *)this->native;
+    if (deviceData->hasCopyQueue()) deviceData->copyTransfers.waitForAll("Device::waitForIdle");
     deviceData->transfers.waitForAll("Device::waitForIdle");
 }
 

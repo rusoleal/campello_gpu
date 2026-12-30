@@ -16,6 +16,7 @@
 #include <campello_gpu/command_buffer.hpp>
 #include <campello_gpu/constants/feature.hpp>
 #include <campello_gpu/validation_diagnostics.hpp>
+#include <campello_gpu/wait_diagnostics.hpp>
 #include "process_events.hpp"
 
 using namespace systems::leal::campello_gpu;
@@ -218,6 +219,102 @@ TEST_P(Uploads, OneMipLevelOfOneLayer) {
     EXPECT_FALSE(cube->upload(0, kFaces, again.data(), again.size()));
     EXPECT_FALSE(cube->upload(0, 0, again.data(), again.size())) << "too short for mip 0";
     EXPECT_FALSE(cube->upload(0, 0, nullptr, kBytes));
+}
+
+// uploadAsync(): in the background, on a discrete GPU's copy queue. Most
+// integrated GPUs run these on one too with CAMPELLO_GPU_COPY_QUEUE=1.
+TEST_P(Uploads, AsyncArrivesInProcessEvents) {
+    constexpr int kCount = 24;
+    std::vector<std::shared_ptr<Texture>> textures;
+    std::vector<std::shared_ptr<Buffer>>  buffers;
+    int arrived = 0, failed = 0;
+    auto count = [&](bool ok) { ok ? ++arrived : ++failed; };
+    for (int i = 0; i < kCount; ++i) {
+        textures.push_back(makeTexture(*device, GetParam()));
+        buffers.push_back(device->createBuffer(kBytes, BufferUsage::storage));
+        ASSERT_TRUE(textures.back() && buffers.back());
+        auto a = pattern(kBytes, i), b = pattern(kBytes, 100 + i);
+        const uint64_t waits = blockingWaitCount();
+        textures.back()->uploadAsync(0, 0, a.data(), kBytes, count);
+        buffers.back()->uploadAsync(0, kBytes, b.data(), count);
+        EXPECT_EQ(blockingWaitCount(), waits);
+        // Rendering goes on meanwhile.
+        if (i % 8 == 7) {
+            auto encoder = device->createCommandEncoder();
+            ASSERT_NE(encoder, nullptr);
+            device->submit(encoder->finish());
+        }
+    }
+    EXPECT_EQ(arrived, 0) << "only in processEvents()";
+    ASSERT_TRUE(processEventsUntil(*device, [&] { return arrived + failed == kCount * 2; }));
+    EXPECT_EQ(failed, 0);
+    for (int i = 0; i < kCount; ++i) {
+        std::vector<uint8_t> out(kBytes);
+        ASSERT_TRUE(textures[i]->download(0, 0, out.data(), kBytes));
+        EXPECT_EQ(out, pattern(kBytes, i)) << "texture " << i;
+        ASSERT_TRUE(buffers[i]->download(0, kBytes, out.data()));
+        EXPECT_EQ(out, pattern(kBytes, 100 + i)) << "buffer " << i;
+    }
+}
+
+// Streaming: the small mips are there and in use, the big ones come later.
+TEST_P(Uploads, AsyncMipLevelBesideOthers) {
+    int usage = static_cast<int>(TextureUsage::textureBinding) | static_cast<int>(TextureUsage::copySrc) |
+                static_cast<int>(TextureUsage::copyDst);
+    if (GetParam()) usage |= static_cast<int>(TextureUsage::renderTarget);
+    auto texture = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, 256, 256, 1, 3, 1,
+                                         static_cast<TextureUsage>(usage));
+    ASSERT_NE(texture, nullptr);
+    auto bytesOf = [](uint32_t mip) { return size_t(256 >> mip) * (256 >> mip) * 4; };
+    auto small = pattern(bytesOf(2), 2);
+    ASSERT_TRUE(texture->upload(2, 0, small.data(), small.size()));
+    device->waitForIdle();
+    for (uint32_t mip = 2; mip-- > 0;) {
+        auto bytes = pattern(bytesOf(mip), mip);
+        int result = -1;
+        texture->uploadAsync(mip, 0, bytes.data(), bytes.size(), [&](bool ok) { result = ok; });
+        // The mip next to it is read and written meanwhile.
+        ASSERT_TRUE(texture->upload(2, 0, small.data(), small.size()));
+        std::vector<uint8_t> out(small.size());
+        ASSERT_TRUE(texture->download(2, 0, out.data(), out.size()));
+        EXPECT_EQ(out, small);
+        ASSERT_TRUE(processEventsUntil(*device, [&] { return result != -1; }));
+        EXPECT_EQ(result, 1);
+    }
+    for (uint32_t mip = 0; mip < 3; ++mip) {
+        std::vector<uint8_t> out(bytesOf(mip));
+        ASSERT_TRUE(texture->download(mip, 0, out.data(), out.size()));
+        EXPECT_TRUE(out == pattern(bytesOf(mip), mip)) << "mip " << mip;
+    }
+}
+
+TEST_P(Uploads, AsyncInvalidOrDroppedOrTheDeviceGoes) {
+    int ok = 0, failed = 0;
+    auto count = [&](bool good) { good ? ++ok : ++failed; };
+    auto bytes = pattern(kBytes, 1);
+    {
+        auto texture = makeTexture(*device, GetParam());
+        auto buffer  = device->createBuffer(kBytes, BufferUsage::storage);
+        ASSERT_TRUE(texture && buffer);
+        texture->uploadAsync(1, 0, bytes.data(), kBytes, count);   // no such mip
+        texture->uploadAsync(0, 0, bytes.data(), 5, count);        // too short
+        buffer->uploadAsync(8, kBytes, bytes.data(), count);       // past the end
+        ASSERT_TRUE(processEventsUntil(*device, [&] { return ok + failed == 3; }));
+        EXPECT_EQ(failed, 3);
+        texture->uploadAsync(0, 0, bytes.data(), kBytes, count);
+        buffer->uploadAsync(0, kBytes, bytes.data(), count);
+        texture->uploadAsync(0, 0, bytes.data(), 5, nullptr);
+    }   // dropped
+    ASSERT_TRUE(processEventsUntil(*device, [&] { return ok == 2; }));
+    auto other   = Device::createDefaultDevice(nullptr);
+    if (!other) return;  // the web has one
+    auto texture = makeTexture(*other, GetParam());
+    ASSERT_NE(texture, nullptr);
+    failed = 0;
+    texture->uploadAsync(0, 0, bytes.data(), kBytes, count);
+    texture.reset();  // the upload keeps it
+    other.reset();
+    EXPECT_EQ(failed, 1) << "the callback is always called";
 }
 
 // upload(0, length, data) takes the mip levels one after the other.

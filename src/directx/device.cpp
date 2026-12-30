@@ -349,7 +349,19 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
 
     // Fences: submits, and uploads / downloads
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->fence));
-    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->uploadFence));
+    data->transfers.device = data->copyTransfers.device = dev;
+    data->transfers.queue  = data->queue;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->transfers.fence));
+    // CAMPELLO_GPU_COPY_QUEUE=0: none; =1: also on an integrated GPU, where
+    // it would share the memory's bandwidth with the rendering.
+    bool copyQueue = !data->sharedMemoryGpu;
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP
+    if (const char* setting = std::getenv("CAMPELLO_GPU_COPY_QUEUE")) copyQueue = std::strcmp(setting, "0") != 0;
+#endif
+    D3D12_COMMAND_QUEUE_DESC copyDesc = {};
+    copyDesc.Type = data->copyTransfers.type = D3D12_COMMAND_LIST_TYPE_COPY;
+    if (copyQueue && SUCCEEDED(dev->CreateCommandQueue(&copyDesc, IID_PPV_ARGS(&data->copyTransfers.queue))))
+        dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->copyTransfers.fence));
 
     // Swapchain (optional — only when a window handle is provided)
     if (pd != nullptr) {
@@ -545,7 +557,9 @@ Device::~Device() {
     // The GPU is idle: every resource still waiting for it (deferRelease()).
     d->alive.reset();
     d->collectReleases(/*everything=*/true);
-    d->releaseUploads();
+    d->transfers.release();
+    d->copyTransfers.release();
+    if (d->copyTransfers.queue) d->copyTransfers.queue->Release();
 
     if (d->fence)      d->fence->Release();
 
@@ -690,7 +704,7 @@ void* Device::getNativeHandle() {
 
 void* Device::getNativeQueueHandle() {
     if (!native) return nullptr;
-    static_cast<DeviceData*>(native)->flushUploads();
+    static_cast<DeviceData*>(native)->transfers.flush();
     return static_cast<void*>(static_cast<DeviceData*>(native)->queue);
 }
 
@@ -2098,7 +2112,8 @@ std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
 
 size_t Device::processEvents() {
     auto* d = static_cast<DeviceData*>(native);
-    d->flushUploads();
+    d->transfers.flush();
+    d->copyTransfers.flush();
     const size_t delivered = d->events.process();
     d->collectReleases();
     return delivered;
@@ -2279,7 +2294,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     const uint64_t recording = h->recording;
     ID3D12CommandList* lists[] = { h->cmdList };
     std::unique_lock<std::mutex> submitLock(d->submitMutex);
-    d->flushUploads();  // what was uploaded before goes first
+    d->transfers.flush();  // what was uploaded before goes first
     d->queue->ExecuteCommandLists(1, lists);
 
     if (d->swapChain) {

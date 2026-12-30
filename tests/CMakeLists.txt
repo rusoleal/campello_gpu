@@ -111,6 +111,11 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
     add_executable(campello_gpu_upload_bench bench/upload_bench.cpp)
     target_link_libraries(campello_gpu_upload_bench campello_gpu)
     set_target_properties(campello_gpu_upload_bench PROPERTIES CXX_STANDARD 20)
+    if(WIN32)
+        add_custom_command(TARGET campello_gpu_upload_bench POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:campello_gpu> $<TARGET_FILE_DIR:campello_gpu_upload_bench>)
+    endif()
 
     add_executable(campello_gpu_integration_tests ${INTEGRATION_TEST_SOURCES})
     target_include_directories(campello_gpu_integration_tests PRIVATE

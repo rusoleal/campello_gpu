@@ -284,3 +284,11 @@ std::shared_ptr<TextureView> Texture::createView(
     result->owner = weak_from_this().lock();
     return result;
 }
+
+// One queue: what is submitted from now on sees it.
+void Texture::uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length,
+                          std::function<void(bool)> callback) {
+    const bool uploaded = upload(mipLevel, arrayLayer, data, length);
+    if (auto* d = static_cast<MetalTextureHandle *>(native)->deviceData)
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) { if (callback) callback(ok && uploaded); });
+}

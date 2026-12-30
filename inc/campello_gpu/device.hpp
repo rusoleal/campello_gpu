@@ -858,7 +858,8 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Delivers the results of asynchronous functions that are ready.
          *
-         * **Non-blocking.** `Buffer::downloadAsync()`, `Texture::downloadAsync()`
+         * **Non-blocking.** `Buffer::downloadAsync()`, `Texture::downloadAsync()`,
+         * `Buffer::uploadAsync()`, `Texture::uploadAsync()`
          * and `CommandBuffer::getGPUExecutionTimeAsync()` call back from here and
          * nowhere else, on the thread that calls it, on every backend. Call it
          * regularly, e.g. once per frame.

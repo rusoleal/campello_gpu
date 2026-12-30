@@ -201,3 +201,10 @@ void Buffer::downloadAsync(uint64_t offset, uint64_t length, void* data,
                                        if (callback) callback(ok);
                                    });
 }
+
+// One queue: what is submitted from now on sees it.
+void Buffer::uploadAsync(uint64_t offset, uint64_t length, const void* data, std::function<void(bool)> callback) {
+    const bool uploaded = upload(offset, length, const_cast<void*>(data));
+    if (auto* d = static_cast<BufferHandle*>(native)->deviceData)
+        d->events.add([] { return true; }, [uploaded, callback = std::move(callback)](bool ok) { if (callback) callback(ok && uploaded); });
+}

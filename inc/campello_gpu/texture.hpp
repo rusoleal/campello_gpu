@@ -136,6 +136,32 @@ namespace systems::leal::campello_gpu
         bool upload(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length);
 
         /**
+         * @brief Uploads one mip level of one array layer in the background.
+         *
+         * Like `upload()`, for data that no frame is waiting for: streaming. On a
+         * discrete GPU the copy runs on its copy queue, beside the rendering,
+         * and `callback` says when it has arrived; elsewhere this is `upload()`,
+         * and the callback comes with the next `Device::processEvents()`. It
+         * runs there and nowhere else, on every backend.
+         *
+         * From this call until the callback, no command may use this mip level
+         * and layer, nor may the GPU still be using it (a mip level no view
+         * includes yet, or a new texture); the others stay usable, but don't
+         * upload a mip chain or generate mipmaps meanwhile. `data` can be reused
+         * as soon as this returns; the texture may be dropped.
+         *
+         * **Non-blocking.**
+         *
+         * @param mipLevel   Mip level to write.
+         * @param arrayLayer Array layer or cube face to write; 0 for 3D textures.
+         * @param data       The whole mip level, tightly packed.
+         * @param length     Number of bytes in `data`.
+         * @param callback   Invoked with `true` once commands may use it, `false` on failure.
+         */
+        void uploadAsync(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length,
+                         std::function<void(bool)> callback);
+
+        /**
          * @brief Downloads texture pixel data to CPU memory.
          *
          * This is a convenience method that copies texture data to a temporary buffer,

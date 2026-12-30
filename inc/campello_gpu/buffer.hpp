@@ -69,6 +69,28 @@ namespace systems::leal::campello_gpu
         bool upload(uint64_t offset, uint64_t length, void *data);
 
         /**
+         * @brief Uploads CPU data into the buffer in the background.
+         *
+         * Like `upload()`, for data that no frame is waiting for: streaming. On a
+         * discrete GPU the copy runs on its copy queue, beside the rendering,
+         * and `callback` says when it has arrived; elsewhere this is `upload()`,
+         * and the callback comes with the next `Device::processEvents()`. It
+         * runs there and nowhere else, on every backend.
+         *
+         * From this call until the callback, no command may use these bytes of
+         * the buffer, nor may the GPU still be using them. `data` can be reused
+         * as soon as this returns; the buffer may be dropped.
+         *
+         * **Non-blocking.**
+         *
+         * @param offset   Byte offset within the buffer at which to begin writing.
+         * @param length   Number of bytes to write.
+         * @param data     Pointer to the source data.
+         * @param callback Invoked with `true` once commands may use it, `false` on failure.
+         */
+        void uploadAsync(uint64_t offset, uint64_t length, const void *data, std::function<void(bool)> callback);
+
+        /**
          * @brief Downloads GPU buffer data to CPU memory.
          *
          * Copies `length` bytes from the GPU buffer starting at `offset` into the
