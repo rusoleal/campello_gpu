@@ -937,10 +937,14 @@ std::shared_ptr<Device> Device::createDevice(std::shared_ptr<Adapter> deviceDef,
     // draw with such a pipeline; inside a pass that is only allowed in a
     // traditional render pass (with a self-dependency, see buildRenderPass()),
     // so a device rendering dynamically needs coherent operations.
-    // CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND=1 leaves them off.
+    // CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND=1 leaves them off. Not on a CPU
+    // rasterizer (lavapipe, SwiftShader): lavapipe (Mesa 26.2) drew a UI's
+    // blended layers as if they weren't there, and a CPU gains nothing from
+    // the hardware path anyway.
     bool advancedBlendSupported = false, advancedBlendCoherent = false;
     const char *noAdvancedBlend = getenv("CAMPELLO_GPU_VULKAN_NO_ADVANCED_BLEND");
-    if (hasAdvancedBlend && deviceProps.apiVersion >= VK_API_VERSION_1_1 && !(noAdvancedBlend && *noAdvancedBlend == '1')) {
+    if (hasAdvancedBlend && deviceProps.apiVersion >= VK_API_VERSION_1_1 &&
+        deviceProps.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && !(noAdvancedBlend && *noAdvancedBlend == '1')) {
         VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT advFeatures{};
         advFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 advFeatures2{};

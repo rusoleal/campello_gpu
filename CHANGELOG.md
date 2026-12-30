@@ -2,6 +2,11 @@
 
 All notable changes to campello_gpu are documented here.
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- **Vulkan: a CPU rasterizer (lavapipe, SwiftShader) doesn't report `Feature::advancedBlendOperations`.** On lavapipe (Mesa 26.2) campello_widgets' layers with such a blend left the target unchanged, though the operations came out right in this library's own tests; the exact cause wasn't found. A CPU gains nothing from the hardware path: a UI there composites by copying the target, as without the feature. Tests: `AdvancedBlend.NotOnACpuRasterizer`, and `AdvancedBlendDraw.ASourceSampledFromATexture` (the source sampled from a texture through a bind group; checked on a Galaxy Tab S7 FE). Linux CI now runs `AdvancedBlend*` on lavapipe.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
