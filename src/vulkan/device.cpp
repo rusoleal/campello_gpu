@@ -2064,7 +2064,11 @@ void* Device::getNativeHandle() {
 }
 
 void* Device::getNativeQueueHandle() {
-    return native ? static_cast<void*>(static_cast<DeviceData *>(native)->graphicsQueue) : nullptr;
+    if (!native) return nullptr;
+    auto deviceData = static_cast<DeviceData *>(native);
+    std::lock_guard<std::mutex> lock(deviceData->gpu_mutex);
+    deviceData->transfers.flush();
+    return static_cast<void*>(deviceData->graphicsQueue);
 }
 
 std::set<Feature> Device::getFeatures()
@@ -3096,6 +3100,12 @@ std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
 
 size_t Device::processEvents() {
     auto deviceData = (DeviceData *)this->native;
+    {
+        // Uploads that no submit() followed. Not if another thread is
+        // submitting: it takes them along.
+        std::unique_lock<std::mutex> lock(deviceData->gpu_mutex, std::try_to_lock);
+        if (lock) deviceData->transfers.flush();
+    }
     const size_t delivered = deviceData->events.process();
     deviceData->transfers.collect();
     deviceData->pipelineCache.tick();
@@ -3848,18 +3858,28 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     };
     {
         std::unique_lock<std::mutex> queueLock(deviceData->gpu_mutex);
+        // Uploads since the last submission go ahead, in the same call. A
+        // batch of their own: they don't wait for the frame's semaphores.
+        auto uploads = deviceData->transfers.takeUploads();
+        VkSubmitInfo batches[2] = {{}, submitInfo};
+        if (uploads) {
+            batches[0].sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            batches[0].commandBufferCount = 1;
+            batches[0].pCommandBuffers    = &uploads->buffer;
+        }
         const VkResult submitResult = done
-            ? vkQueueSubmit(deviceData->graphicsQueue, 1, &submitInfo, done->fence)
+            ? vkQueueSubmit(deviceData->graphicsQueue, uploads ? 2 : 1, uploads ? batches : batches + 1, done->fence)
             : VK_ERROR_OUT_OF_HOST_MEMORY;
         tellCaller(submitResult);
         if (submitResult != VK_SUCCESS) {
+            deviceData->transfers.submitFailed();
             reportSubmitFailure(submitResult);
             surfaceSubmitFailed(surfacePresents);
             queueLock.unlock();
             deviceData->endRecording(cbHandle->recording, cbHandle->lane, cbHandle->holdsFrameLock);
             return;
         }
-        cbHandle->serial = deviceData->transfers.submittedFrame(done);
+        cbHandle->serial = deviceData->transfers.submittedFrame(done, std::move(uploads));
         if (cbHandle->hasSwapchain && cbHandle->currentImageIndex < deviceData->imagesInFlight.size())
             deviceData->imagesInFlight[cbHandle->currentImageIndex] = done;
         for (auto &written : cbHandle->copiedInto) *written = cbHandle->serial;

@@ -95,23 +95,17 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     }
     // Private (GPU-written textures, see Device::createTexture()): the CPU
     // can't write it, so the data goes through a shared staging buffer and a
-    // blit. The command buffer keeps the
-    // staging buffer until it's done, and later work on the queue sees the result.
+    // blit. The command buffer keeps the staging buffer until it's done. It's
+    // committed ahead of the next one, so later work sees the result.
     if (!handle->deviceData || !handle->deviceData->commandQueue) return false;
     auto *staging = tex->device()->newBuffer(data, length, MTL::ResourceStorageModeShared);
     if (!staging) return false;
-    auto *cmdBuffer = handle->deviceData->commandQueue->commandBuffer();
-    auto *blit = cmdBuffer ? cmdBuffer->blitCommandEncoder() : nullptr;
-    if (!blit) {
-        staging->release();
-        return false;
-    }
-    blit->copyFromBuffer(staging, 0, bytesPerRow, bytesPerImage, MTL::Size::Make(w, h, d), tex, 0, 0,
-                         MTL::Origin::Make(0, 0, 0));
-    blit->endEncoding();
-    handle->deviceData->commit(cmdBuffer);
+    const bool ok = handle->deviceData->upload(length, [&](MTL::BlitCommandEncoder *blit) {
+        blit->copyFromBuffer(staging, 0, bytesPerRow, bytesPerImage, MTL::Size::Make(w, h, d), tex, 0, 0,
+                             MTL::Origin::Make(0, 0, 0));
+    });
     staging->release();
-    return true;
+    return ok;
 }
 
 // Commits the copy into `readback`. Null on failure.

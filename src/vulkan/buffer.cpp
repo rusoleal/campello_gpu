@@ -90,7 +90,7 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void *data) {
     memcpy(staging.data, data, length);
 
     std::lock_guard<std::mutex> lock(d->gpu_mutex);
-    const uint64_t serial = d->transfers.run([&](VkCommandBuffer cmd) {
+    const uint64_t serial = d->transfers.record(length, [&](VkCommandBuffer cmd) {
         // In order with the work before and after it, which nobody waits for.
         VkMemoryBarrier barrier{};
         barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;

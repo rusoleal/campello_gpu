@@ -3,12 +3,15 @@
 #include "../common/wait_scope.hpp"
 
 #include <algorithm>
+#include <utility>
 
 using namespace systems::leal::campello_gpu;
 
 namespace {
 constexpr VkDeviceSize kBlockSize    = 4 * 1024 * 1024;
 constexpr VkDeviceSize kMaxIdleBytes = 32 * 1024 * 1024;
+// Uploads don't wait for the next submission beyond this: the GPU can start.
+constexpr VkDeviceSize kMaxPendingBytes = 8 * 1024 * 1024;
 constexpr VkDeviceSize kAlignment    = 256;  // any texel block, and optimalBufferCopyOffsetAlignment
 }
 
@@ -32,9 +35,59 @@ void Transfers::poll() {
     while (!running.empty() && running.front().fence->status() != VK_NOT_READY) finishFirst();
 }
 
-uint64_t Transfers::submittedFrame(std::shared_ptr<Recycler::Fence> fence) {
+static bool beginCommands(VkCommandBuffer cmd) {
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    return vkBeginCommandBuffer(cmd, &beginInfo) == VK_SUCCESS;
+}
+
+uint64_t Transfers::record(VkDeviceSize bytes, const std::function<void(VkCommandBuffer)>& record) {
+    if (!uploads) {
+        auto commands = recycler->commands();
+        if (!commands || !beginCommands(commands->buffer)) return 0;
+        uploads = std::move(commands);
+        uploadBytes = 0;
+    }
+    record(uploads->buffer);
+    uploadBytes += bytes;
+    uint64_t serial;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        uploadsPending = true;
+        serial = lastSerial();
+    }
+    if (uploadBytes >= kMaxPendingBytes) flush();
+    return serial;
+}
+
+std::shared_ptr<Recycler::Commands> Transfers::takeUploads() {
+    if (uploads) vkEndCommandBuffer(uploads->buffer);
+    return std::exchange(uploads, nullptr);
+}
+
+void Transfers::submitFailed() {
     std::lock_guard<std::mutex> lock(mutex);
-    running.push_back({++submitted, std::move(fence)});
+    uploadsPending = false;
+}
+
+void Transfers::flush() {
+    auto commands = takeUploads();
+    if (!commands) return;
+    auto fence = recycler->fence();
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers    = &commands->buffer;
+    if (!fence || vkQueueSubmit(queue, 1, &submitInfo, fence->fence) != VK_SUCCESS) return submitFailed();
+    submittedFrame(std::move(fence), std::move(commands));
+}
+
+uint64_t Transfers::submittedFrame(std::shared_ptr<Recycler::Fence> fence,
+                                   std::shared_ptr<Recycler::Commands> before) {
+    std::lock_guard<std::mutex> lock(mutex);
+    uploadsPending = false;
+    running.push_back({++submitted, std::move(fence), nullptr, std::move(before)});
     return submitted;
 }
 
@@ -46,27 +99,30 @@ uint64_t Transfers::run(const std::function<void(VkCommandBuffer)>& record,
     if (!commands) return 0;
     const VkCommandBuffer cmd = commands->buffer;
 
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &beginInfo);
+    if (!beginCommands(cmd)) return 0;
     record(cmd);
     vkEndCommandBuffer(cmd);
 
+    auto before = takeUploads();
+    const VkCommandBuffer buffers[2] = { before ? before->buffer : cmd, cmd };
     VkSubmitInfo submitInfo{};
     submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers    = &cmd;
-    if (vkQueueSubmit(queue, 1, &submitInfo, fence->fence) != VK_SUCCESS) return 0;
+    submitInfo.commandBufferCount = before ? 2 : 1;
+    submitInfo.pCommandBuffers    = buffers;
+    if (vkQueueSubmit(queue, 1, &submitInfo, fence->fence) != VK_SUCCESS) {
+        submitFailed();
+        return 0;
+    }
     if (signals) *signals = fence;
     std::lock_guard<std::mutex> lock(mutex);
-    running.push_back({++submitted, std::move(fence), std::move(commands)});
+    uploadsPending = false;
+    running.push_back({++submitted, std::move(fence), std::move(commands), std::move(before)});
     return submitted;
 }
 
 uint64_t Transfers::lastSubmitted() {
     std::lock_guard<std::mutex> lock(mutex);
-    return submitted;
+    return lastSerial();
 }
 
 bool Transfers::isDone(uint64_t serial) {
@@ -185,7 +241,7 @@ void Transfers::endRecording(uint64_t id) {
     // Not only once nobody records: with several threads that may never be.
     while (!droppedWhileRecording.empty() &&
            (recordings.empty() || droppedWhileRecording.front().first < *recordings.begin())) {
-        dropped.push_back({submitted, std::move(droppedWhileRecording.front().second)});
+        dropped.push_back({lastSerial(), std::move(droppedWhileRecording.front().second)});
         droppedWhileRecording.pop_front();
     }
 }
@@ -197,9 +253,9 @@ void Transfers::drop(Dropped d) {
             droppedWhileRecording.push_back({lastRecording, std::move(d)});
             return;
         }
-        if (completed < submitted) poll();
-        if (completed < submitted) {
-            dropped.push_back({submitted, std::move(d)});
+        if (completed < lastSerial()) poll();
+        if (completed < lastSerial()) {
+            dropped.push_back({lastSerial(), std::move(d)});
             return;
         }
     }
@@ -234,7 +290,9 @@ void Transfers::collect() {
 }
 
 void Transfers::shutdown() {
+    uploads.reset();  // waitForAll() submitted them, unless the device is lost
     std::lock_guard<std::mutex> lock(mutex);
+    uploadsPending = false;
     while (!running.empty()) finishFirst();
     for (auto& [serial, d] : dropped) destroy(d);
     for (auto& [recording, d] : droppedWhileRecording) destroy(d);

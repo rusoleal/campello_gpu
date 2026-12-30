@@ -182,7 +182,9 @@ namespace systems::leal::campello_gpu
          * @brief The native queue every `submit()` goes to.
          *
          * Work submitted here runs after the campello_gpu work submitted
-         * before it.
+         * before it. `upload()` calls go to the queue with the next
+         * `submit()`, or when this function is called: call it again, don't
+         * keep the handle, if your work reads what was just uploaded.
          *
          * | Backend | Type |
          * |---|---|

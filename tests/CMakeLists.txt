@@ -59,6 +59,7 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
         platform/test_device.cpp
         platform/test_buffer.cpp
         platform/test_blocking.cpp
+        platform/test_uploads.cpp
         platform/test_texture.cpp
         platform/test_texture_view.cpp
         platform/test_command_encoder.cpp
@@ -106,6 +107,11 @@ if(BUILD_INTEGRATION_TESTS AND NOT EMSCRIPTEN)
     if(APPLE)
         list(APPEND INTEGRATION_TEST_SOURCES platform/test_device_present_race.cpp)
     endif()
+    # Not a test: what uploads cost a frame, to run by hand on a device.
+    add_executable(campello_gpu_upload_bench bench/upload_bench.cpp)
+    target_link_libraries(campello_gpu_upload_bench campello_gpu)
+    set_target_properties(campello_gpu_upload_bench PROPERTIES CXX_STANDARD 20)
+
     add_executable(campello_gpu_integration_tests ${INTEGRATION_TEST_SOURCES})
     target_include_directories(campello_gpu_integration_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/inc

@@ -199,6 +199,7 @@ Device::~Device() {
     if (native != nullptr) {
         auto *deviceData = static_cast<MetalDeviceData *>(native);
         deviceData->events.cancel();
+        deviceData->flushUploads();
         destroyMetalExternalImageConverter(deviceData);
         if (deviceData->timestampQueryBuffer) deviceData->timestampQueryBuffer->release();
         if (deviceData->commandQueue) deviceData->commandQueue->release();
@@ -256,7 +257,10 @@ void* Device::getNativeHandle() {
 }
 
 void* Device::getNativeQueueHandle() {
-    return native ? static_cast<void*>(static_cast<MetalDeviceData *>(native)->commandQueue) : nullptr;
+    if (!native) return nullptr;
+    MetalAutoreleasePool pool;
+    static_cast<MetalDeviceData *>(native)->flushUploads();
+    return static_cast<void*>(static_cast<MetalDeviceData *>(native)->commandQueue);
 }
 
 std::set<Feature> Device::getFeatures() {
@@ -1086,7 +1090,9 @@ std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
 
 size_t Device::processEvents() {
     MetalAutoreleasePool pool;
-    return static_cast<MetalDeviceData *>(native)->events.process();
+    auto *deviceData = static_cast<MetalDeviceData *>(native);
+    deviceData->flushUploads();
+    return deviceData->events.process();
 }
 
 std::shared_ptr<CommandEncoder> Device::newCommandEncoder(bool mayWait) {

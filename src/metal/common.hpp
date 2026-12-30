@@ -139,13 +139,52 @@ struct MetalDeviceData {
     /// finishes in order, so once the last one is done all are.
     void commit(MTL::CommandBuffer *cmd) {
         std::lock_guard<std::mutex> lock(lastCommitMutex);
+        commitUploads();
         cmd->commit();
         lastCommit = NS::RetainPtr(cmd);
     }
     MetalCommands committedLast() {
         std::lock_guard<std::mutex> lock(lastCommitMutex);
+        commitUploads();
         return lastCommit;
     }
+
+    /// Encodes an upload of `bytes` with `encode(blit encoder)`. Uploads share
+    /// one command buffer, committed ahead of the next one: each costs the
+    /// GPU as much as a small copy itself. False on failure.
+    template <typename Encode>
+    bool upload(uint64_t bytes, Encode &&encode) {
+        std::lock_guard<std::mutex> lock(lastCommitMutex);
+        if (!uploads) {
+            auto *cmd = commandQueue->commandBuffer();
+            uploadEncoder = cmd ? NS::RetainPtr(cmd->blitCommandEncoder()) : NS::SharedPtr<MTL::BlitCommandEncoder>();
+            if (!uploadEncoder) return false;
+            uploads = NS::RetainPtr(cmd);
+            uploadBytes = 0;
+        }
+        encode(uploadEncoder.get());
+        uploadBytes += bytes;
+        if (uploadBytes >= kMaxPendingBytes) commitUploads();
+        return true;
+    }
+    /// Commits the uploads that nothing was committed after.
+    void flushUploads() {
+        std::lock_guard<std::mutex> lock(lastCommitMutex);
+        commitUploads();
+    }
+    // Under lastCommitMutex.
+    void commitUploads() {
+        if (!uploads) return;
+        uploadEncoder->endEncoding();
+        uploads->commit();
+        lastCommit = uploads;
+        uploadEncoder.reset();
+        uploads.reset();
+    }
+    static constexpr uint64_t kMaxPendingBytes = 8ull << 20;
+    MetalCommands                           uploads;  // encoded, not committed
+    NS::SharedPtr<MTL::BlitCommandEncoder>  uploadEncoder;
+    uint64_t                                uploadBytes = 0;
     std::mutex    lastCommitMutex;
     MetalCommands lastCommit;
 
