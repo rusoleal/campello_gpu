@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "common.hpp"
+#include "../common/texture_layout.hpp"
 #include <campello_gpu/texture.hpp>
 #include <campello_gpu/texture_view.hpp>
 #include <campello_gpu/constants/pixel_format.hpp>
@@ -177,31 +178,32 @@ std::shared_ptr<TextureView> Texture::createView(
     return result;
 }
 
-bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
-    if (!native || !data || length == 0) return false;
-    auto* h   = static_cast<TextureHandle*>(native);
-    auto* dev = h->device;
-    if (!dev || !h->queue) return false;
-
-    // Query the actual footprint required by D3D12 for subresource 0
-    D3D12_RESOURCE_DESC texDesc = h->resource->GetDesc();
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+// Copies `mips`, one after the other in `data`, into `layer` from `firstMip`.
+static bool uploadMips(TextureHandle* h, const std::vector<detail::MipLayout>& mips, uint32_t firstMip,
+                       uint32_t layer, const void* data) {
+    if (!h->device || !h->deviceData || !h->resource || mips.empty()) return false;
+    const D3D12_RESOURCE_DESC texDesc = h->resource->GetDesc();
+    const UINT first = CalcSubresource(firstMip, layer, 0, texDesc.MipLevels,
+                                       texDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : texDesc.DepthOrArraySize);
+    const UINT count = static_cast<UINT>(mips.size());
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
     UINT64 totalBytes = 0;
-    dev->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
-    if (totalBytes == 0) return false;
+    h->device->GetCopyableFootprints(&texDesc, first, count, 0, footprints.data(), nullptr, nullptr, &totalBytes);
+    if (totalBytes == 0 || totalBytes == UINT64_MAX) return false;
 
-    if (!h->deviceData) return false;
-    return h->deviceData->upload(totalBytes, [&](void* mapped) {
-        // Row by row, respecting D3D12's row pitch alignment
-        // Infer bytes-per-pixel from footprint width vs row pitch
-        UINT srcBytesPerRow = static_cast<UINT>(length / (h->height > 0 ? h->height : 1));
-        for (UINT row = 0; row < h->height; ++row) {
-            std::memcpy(
-                static_cast<uint8_t*>(mapped) + footprint.Footprint.RowPitch * row,
-                static_cast<const uint8_t*>(data) + srcBytesPerRow * row,
-                (std::min)(srcBytesPerRow, footprint.Footprint.RowPitch));
+    return h->deviceData->upload(totalBytes, [&](uint8_t* mapped) {
+        // Row by row: D3D12's rows are 256 bytes aligned.
+        auto* src = static_cast<const uint8_t*>(data);
+        for (UINT i = 0; i < count; ++i) {
+            const auto& m = mips[i];
+            uint8_t* dst = mapped + footprints[i].Offset;
+            for (uint64_t row = 0; row < uint64_t(m.blockRows) * m.depth; ++row) {
+                std::memcpy(dst, src, static_cast<size_t>(m.bytesPerRow));
+                dst += footprints[i].Footprint.RowPitch;
+                src += m.bytesPerRow;
+            }
         }
-    }, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging) {
+    }, [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, UINT64 stagingOffset) {
         // Transition texture to COPY_DEST from its actual current state — NOT a
         // hardcoded COMMON. createTexture() creates any renderTarget-usage
         // texture already in RENDER_TARGET (not COMMON) for all subresources at
@@ -217,16 +219,19 @@ bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         list->ResourceBarrier(1, &barrier);
 
-        D3D12_TEXTURE_COPY_LOCATION dst = {};
-        dst.pResource        = h->resource;
-        dst.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst.SubresourceIndex = 0;
+        for (UINT i = 0; i < count; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION dst = {};
+            dst.pResource        = h->resource;
+            dst.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = first + i;
 
-        D3D12_TEXTURE_COPY_LOCATION src = {};
-        src.pResource       = staging;
-        src.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src.PlacedFootprint = footprint;
-        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            D3D12_TEXTURE_COPY_LOCATION src = {};
+            src.pResource              = staging;
+            src.Type                   = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint        = footprints[i];
+            src.PlacedFootprint.Offset += stagingOffset;
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
 
         // Transition COPY_DEST → COMMON, and keep the tracked state in sync —
         // otherwise a later use of this texture (e.g. generateMipmaps(),
@@ -238,6 +243,23 @@ bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
         list->ResourceBarrier(1, &barrier);
         h->currentState = D3D12_RESOURCE_STATE_COMMON;
     });
+}
+
+static uint32_t depthOf(const TextureHandle* h) { return h->dimension == TextureType::tt3d ? h->depthOrLayers : 1; }
+
+bool Texture::upload(uint64_t /*offset*/, uint64_t length, void* data) {
+    if (!native || !data) return false;
+    auto* h = static_cast<TextureHandle*>(native);
+    return uploadMips(h, detail::mipsIn(length, h->format, h->width, h->height, depthOf(h), h->mipLevels), 0, 0, data);
+}
+
+bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length) {
+    if (!native || !data) return false;
+    auto* h = static_cast<TextureHandle*>(native);
+    const uint32_t layers = h->dimension == TextureType::tt3d ? 1 : h->depthOrLayers;
+    if (mipLevel >= h->mipLevels || arrayLayer >= layers) return false;
+    const auto mip = detail::mipLayout(h->format, h->width, h->height, depthOf(h), mipLevel);
+    return mip.bytes != 0 && length >= mip.bytes && uploadMips(h, {mip}, mipLevel, arrayLayer, data);
 }
 
 uint32_t    Texture::getDepthOrarrayLayers() {

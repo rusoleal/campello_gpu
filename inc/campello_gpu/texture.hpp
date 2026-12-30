@@ -96,21 +96,44 @@ namespace systems::leal::campello_gpu
         /**
          * @brief Uploads CPU pixel data into the texture.
          *
-         * Copies `length` bytes from `data` into the texture starting at byte `offset`
-         * within the texture's backing storage. For most use-cases `offset` is 0 and
-         * `length` equals the full texture size.
+         * `data` holds mip level 0, optionally followed by the next mip levels,
+         * tightly packed; every level that fits in `length` is written. Array
+         * layers and cube faces other than the first have
+         * `upload(mipLevel, arrayLayer, data, length)`.
          *
-         * `data` can be reused as soon as this returns. The GPU may still be
-         * copying then; work submitted later sees the new pixels.
+         * `data` can be reused as soon as this returns. The GPU copies later;
+         * work submitted after this call sees the new pixels. Uploads go to the
+         * GPU together, ahead of the next `Device::submit()`,
+         * `Device::processEvents()` or download, so many small ones are cheap.
          *
          * **Non-blocking.**
          *
-         * @param offset Byte offset within the texture storage.
+         * @param offset Pass 0.
          * @param length Number of bytes to write.
          * @param data   Pointer to the source pixel data.
-         * @return `true` on success, `false` otherwise.
+         * @return `true` on success, `false` otherwise, also when `length` is
+         *         less than mip level 0.
          */
         bool upload(uint64_t offset, uint64_t length, void *data);
+
+        /**
+         * @brief Uploads CPU pixel data into one mip level of one array layer.
+         *
+         * Like `upload()` above, for a single subresource: a mip level that
+         * arrives later than the others, or a cube face. The other
+         * subresources keep their contents.
+         *
+         * **Non-blocking.**
+         *
+         * @param mipLevel   Mip level to write.
+         * @param arrayLayer Array layer or cube face to write; 0 for 3D textures,
+         *                   whose mip level is written with all its slices.
+         * @param data       The whole mip level, tightly packed (whole blocks for
+         *                   compressed formats).
+         * @param length     Number of bytes in `data`, at least the mip level's size.
+         * @return `true` on success, `false` otherwise.
+         */
+        bool upload(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length);
 
         /**
          * @brief Downloads texture pixel data to CPU memory.

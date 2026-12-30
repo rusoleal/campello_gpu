@@ -3,6 +3,8 @@
 #include <campello_gpu/texture.hpp>
 #include <campello_gpu/texture_view.hpp>
 #include "texture_handle.hpp"
+#include "../common/texture_layout.hpp"
+#include <vector>
 
 using namespace systems::leal::campello_gpu;
 
@@ -74,23 +76,18 @@ TextureUsage Texture::getUsage() {
     return static_cast<TextureUsage>(result);
 }
 
-bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
-    MetalAutoreleasePool pool;
-    auto handle = (MetalTextureHandle *)native;
-    auto *tex    = handle->texture;
-    uint32_t w   = (uint32_t)tex->width();
-    uint32_t h   = (uint32_t)tex->height();
-    uint32_t d   = (uint32_t)tex->depth();
-
-    // Compute bytes-per-row from the pixel format size stored in the texture.
-    // We use the raw length / height as the row stride since callers are expected
-    // to pass tightly-packed data for mip level 0.
-    NS::UInteger bytesPerRow   = (h > 0) ? (length / h) : length;
-    NS::UInteger bytesPerImage = length;
-
+// Copies `mips`, one after the other in `data`, into `layer` from `firstMip`.
+static bool uploadMips(MetalTextureHandle *handle, const std::vector<detail::MipLayout> &mips, uint32_t firstMip,
+                       uint32_t layer, const void *data) {
+    auto *tex = handle->texture;
     if (tex->storageMode() != MTL::StorageModePrivate) {
-        MTL::Region region = MTL::Region::Make3D(0, 0, 0, w, h, d);
-        tex->replaceRegion(region, 0, 0, data, bytesPerRow, bytesPerImage);
+        auto *bytes = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < mips.size(); ++i) {
+            const auto &m = mips[i];
+            tex->replaceRegion(MTL::Region::Make3D(0, 0, 0, m.width, m.height, m.depth), firstMip + i, layer,
+                               bytes, m.bytesPerRow, m.bytesPerSlice);
+            bytes += m.bytes;
+        }
         return true;
     }
     // Private (GPU-written textures, see Device::createTexture()): the CPU
@@ -98,14 +95,44 @@ bool Texture::upload(uint64_t offset, uint64_t length, void *data) {
     // blit. The command buffer keeps the staging buffer until it's done. It's
     // committed ahead of the next one, so later work sees the result.
     if (!handle->deviceData || !handle->deviceData->commandQueue) return false;
+    uint64_t length = 0;
+    for (const auto &m : mips) length += m.bytes;
     auto *staging = tex->device()->newBuffer(data, length, MTL::ResourceStorageModeShared);
     if (!staging) return false;
     const bool ok = handle->deviceData->upload(length, [&](MTL::BlitCommandEncoder *blit) {
-        blit->copyFromBuffer(staging, 0, bytesPerRow, bytesPerImage, MTL::Size::Make(w, h, d), tex, 0, 0,
-                             MTL::Origin::Make(0, 0, 0));
+        uint64_t offset = 0;
+        for (size_t i = 0; i < mips.size(); ++i) {
+            const auto &m = mips[i];
+            blit->copyFromBuffer(staging, offset, m.bytesPerRow, m.bytesPerSlice,
+                                 MTL::Size::Make(m.width, m.height, m.depth), tex, layer, firstMip + i,
+                                 MTL::Origin::Make(0, 0, 0));
+            offset += m.bytes;
+        }
     });
     staging->release();
     return ok;
+}
+
+bool Texture::upload(uint64_t /*offset*/, uint64_t length, void *data) {
+    MetalAutoreleasePool pool;
+    auto *handle = (MetalTextureHandle *)native;
+    auto *tex    = handle->texture;
+    if (!data) return false;
+    const auto mips = detail::mipsIn(length, getFormat(), (uint32_t)tex->width(), (uint32_t)tex->height(),
+                                     (uint32_t)tex->depth(), (uint32_t)tex->mipmapLevelCount());
+    return !mips.empty() && uploadMips(handle, mips, 0, 0, data);
+}
+
+bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void *data, uint64_t length) {
+    MetalAutoreleasePool pool;
+    auto *handle = (MetalTextureHandle *)native;
+    auto *tex    = handle->texture;
+    const auto type = tex->textureType();
+    const bool cube = type == MTL::TextureTypeCube || type == MTL::TextureTypeCubeArray;
+    if (!data || mipLevel >= tex->mipmapLevelCount() || arrayLayer >= tex->arrayLength() * (cube ? 6 : 1)) return false;
+    const auto mip = detail::mipLayout(getFormat(), (uint32_t)tex->width(), (uint32_t)tex->height(),
+                                       (uint32_t)tex->depth(), mipLevel);
+    return mip.bytes != 0 && length >= mip.bytes && uploadMips(handle, {mip}, mipLevel, arrayLayer, data);
 }
 
 // Commits the copy into `readback`. Null on failure.

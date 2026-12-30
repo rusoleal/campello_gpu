@@ -41,6 +41,7 @@
 #include <campello_gpu/constants/index_format.hpp>
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 using namespace systems::leal::campello_gpu;
@@ -338,6 +339,14 @@ static DeviceData* createDeviceData(IDXGIAdapter1* adapter, void* pd,
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     }
 
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))))
+        data->sharedMemoryGpu = architecture.UMA;
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP
+    // For the tests: a discrete GPU's memory choices on an integrated one.
+    if (std::getenv("CAMPELLO_GPU_D3D12_DISCRETE")) data->sharedMemoryGpu = false;
+#endif
+
     // Fences: submits, and uploads / downloads
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->fence));
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&data->uploadFence));
@@ -548,6 +557,7 @@ Device::~Device() {
     if (d->drawCmdSig)        d->drawCmdSig->Release();
     if (d->drawIndexedCmdSig) d->drawIndexedCmdSig->Release();
     if (d->dispatchCmdSig)    d->dispatchCmdSig->Release();
+    if (d->zeros)             d->zeros->Release();
 
     for (auto& kv : d->mipmapPSOs) {
         if (kv.second) kv.second->Release();
@@ -679,7 +689,9 @@ void* Device::getNativeHandle() {
 }
 
 void* Device::getNativeQueueHandle() {
-    return native ? static_cast<void*>(static_cast<DeviceData*>(native)->queue) : nullptr;
+    if (!native) return nullptr;
+    static_cast<DeviceData*>(native)->flushUploads();
+    return static_cast<void*>(static_cast<DeviceData*>(native)->queue);
 }
 
 std::set<Feature> Device::getFeatures() {
@@ -1005,10 +1017,34 @@ static BufferHandle* createBufferHandle(DeviceData* d, uint64_t size, BufferUsag
                  ((u & static_cast<int>(BufferUsage::storage)) ||
                   (u & static_cast<int>(BufferUsage::accelerationStructureStorage)));
 
+    // On a discrete GPU, vertices, indices and indirect arguments go to its
+    // own memory: from an upload heap it would read them over PCIe for every
+    // draw. Uniforms stay in the CPU's memory: small, and new every frame.
+    const bool copiedInto = (u & static_cast<int>(BufferUsage::copyDst)) != 0;
+    const bool gpuReads   = (u & (static_cast<int>(BufferUsage::vertex) | static_cast<int>(BufferUsage::index) |
+                                  static_cast<int>(BufferUsage::indirect))) != 0;
+    const bool cpuWrites  = (u & static_cast<int>(BufferUsage::mapWrite)) != 0;
+    using Memory = DeviceData::BufferMemory;
+    const Memory memory = isReadback                                            ? Memory::readback
+                        : isUAV                                                 ? Memory::storage
+                        : !d->sharedMemoryGpu && gpuReads && !cpuWrites         ? Memory::gpu
+                        : copiedInto                                            ? Memory::shared
+                                                                                : Memory::upload;
+
     D3D12_HEAP_PROPERTIES hp = {};
-    if (isReadback)    hp.Type = D3D12_HEAP_TYPE_READBACK;
-    else if (isUAV)    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    else               hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    switch (memory) {
+        case Memory::readback: hp.Type = D3D12_HEAP_TYPE_READBACK; break;
+        case Memory::storage:
+        case Memory::gpu:      hp.Type = D3D12_HEAP_TYPE_DEFAULT; break;
+        case Memory::upload:   hp.Type = D3D12_HEAP_TYPE_UPLOAD; break;
+        case Memory::shared:
+            // An upload heap in all but name: buffers in one can't leave
+            // GENERIC_READ, so nothing can be copied into them.
+            hp.Type                 = D3D12_HEAP_TYPE_CUSTOM;
+            hp.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+            hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+            break;
+    }
 
     D3D12_RESOURCE_DESC rd = {};
     rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1034,15 +1070,15 @@ static BufferHandle* createBufferHandle(DeviceData* d, uint64_t size, BufferUsag
     D3D12_RESOURCE_STATES initialState =
         isReadback              ? D3D12_RESOURCE_STATE_COPY_DEST :
         isAccelerationStructure ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
-        isUAV                   ? D3D12_RESOURCE_STATE_COMMON :
-                                  D3D12_RESOURCE_STATE_GENERIC_READ;
+        memory == Memory::upload ? D3D12_RESOURCE_STATE_GENERIC_READ :
+                                  D3D12_RESOURCE_STATE_COMMON;
 
     const UINT64 alignedSize = rd.Width;
     const UINT64 capacity    = filled && !isReadback && !isAccelerationStructure ? DeviceData::bufferCapacity(alignedSize) : 0;
     DeviceData::FreeBuffer kept;
     if (capacity) {
         rd.Width = capacity;
-        kept     = d->takeFreeBuffer(capacity, isUAV);
+        kept     = d->takeFreeBuffer(capacity, memory);
     }
 
     ID3D12Resource* resource = kept.resource;
@@ -1060,11 +1096,13 @@ static BufferHandle* createBufferHandle(DeviceData* d, uint64_t size, BufferUsag
     handle->allocatedSize = alignedSize;  // Aligned allocation size
     handle->reuseCapacity = capacity;
     handle->mapped     = kept.mapped;
+    handle->memory     = memory;
+    handle->copiedInto = copiedInto && !isReadback;
     handle->deviceData = d;
     if (isReadback) handle->lastCopy = std::make_shared<std::atomic<UINT64>>(0);
 
     // Persistently map CPU-accessible heaps (upload / readback); not for default-heap UAV
-    if (!isUAV && !handle->mapped) {
+    if (memory != Memory::storage && memory != Memory::gpu && !handle->mapped) {
         D3D12_RANGE readRange = { 0, 0 };
         resource->Map(0, &readRange, &handle->mapped);
     }
@@ -2060,6 +2098,7 @@ std::shared_ptr<CommandEncoder> Device::tryCreateCommandEncoder() {
 
 size_t Device::processEvents() {
     auto* d = static_cast<DeviceData*>(native);
+    d->flushUploads();
     const size_t delivered = d->events.process();
     d->collectReleases();
     return delivered;
@@ -2240,6 +2279,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     const uint64_t recording = h->recording;
     ID3D12CommandList* lists[] = { h->cmdList };
     std::unique_lock<std::mutex> submitLock(d->submitMutex);
+    d->flushUploads();  // what was uploaded before goes first
     d->queue->ExecuteCommandLists(1, lists);
 
     if (d->swapChain) {

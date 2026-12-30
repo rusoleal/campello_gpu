@@ -52,6 +52,7 @@ void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer,
     h->deviceData->ensureDrawCommandSignature();
     if (!h->deviceData->drawCmdSig) return;
     h->cmdList->IASetPrimitiveTopology(h->topology);
+    h->bufferStates->read(bh, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     h->cmdList->ExecuteIndirect(h->deviceData->drawCmdSig, 1,
                                  bh->resource, indirectOffset, nullptr, 0);
 }
@@ -65,6 +66,7 @@ void RenderPassEncoder::drawIndexedIndirect(std::shared_ptr<Buffer> indirectBuff
     if (!h->deviceData->drawIndexedCmdSig) return;
     if (h->hasIBV) h->cmdList->IASetIndexBuffer(&h->ibv);
     h->cmdList->IASetPrimitiveTopology(h->topology);
+    h->bufferStates->read(bh, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     h->cmdList->ExecuteIndirect(h->deviceData->drawIndexedCmdSig, 1,
                                  bh->resource, indirectOffset, nullptr, 0);
 }
@@ -211,6 +213,7 @@ void RenderPassEncoder::setIndexBuffer(const std::shared_ptr<Buffer>& buffer,
         ? static_cast<UINT>(bh->size - offset)
         : static_cast<UINT>(size);
 
+    h->bufferStates->read(bh, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     h->ibv.BufferLocation = bh->resource->GetGPUVirtualAddress() + offset;
     h->ibv.SizeInBytes    = byteSize;
     h->ibv.Format         = fmt;
@@ -266,6 +269,7 @@ void RenderPassEncoder::setVertexBuffer(uint32_t slot, const std::shared_ptr<Buf
 
     UINT stride = (slot < h->vertexStrides.size()) ? h->vertexStrides[slot] : 0;
 
+    h->bufferStates->read(bh, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     D3D12_VERTEX_BUFFER_VIEW vbv;
     vbv.BufferLocation = bh->resource->GetGPUVirtualAddress() + offset;
     vbv.SizeInBytes    = byteSize;

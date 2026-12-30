@@ -14,6 +14,7 @@
 #include <campello_gpu/fence.hpp>
 #include <campello_gpu/command_encoder.hpp>
 #include <campello_gpu/command_buffer.hpp>
+#include <campello_gpu/constants/feature.hpp>
 #include <campello_gpu/validation_diagnostics.hpp>
 #include "process_events.hpp"
 
@@ -184,6 +185,125 @@ TEST_P(Uploads, ThreadsUploadWhileAnotherSubmits) {
     EXPECT_EQ(rounds, 180);
 }
 #endif
+
+// Every mip level of every cube face on its own, in any order.
+TEST_P(Uploads, OneMipLevelOfOneLayer) {
+    int usage = static_cast<int>(TextureUsage::textureBinding) | static_cast<int>(TextureUsage::copySrc) |
+                static_cast<int>(TextureUsage::copyDst);
+    if (GetParam()) usage |= static_cast<int>(TextureUsage::renderTarget);
+    constexpr uint32_t kMips = 3, kFaces = 6;
+    auto cube = device->createTexture(TextureType::ttCube, PixelFormat::rgba8unorm, kSide, kSide, 1, kMips, 1,
+                                      static_cast<TextureUsage>(usage));
+    ASSERT_NE(cube, nullptr);
+    auto bytesOf = [](uint32_t mip) { return uint64_t(kSide >> mip) * (kSide >> mip) * 4; };
+    auto seed    = [](uint32_t mip, uint32_t face) { return face * 10 + mip; };
+    for (uint32_t mip = kMips; mip-- > 0;) {
+        for (uint32_t face = 0; face < kFaces; ++face) {
+            auto bytes = pattern(bytesOf(mip), seed(mip, face));
+            ASSERT_TRUE(cube->upload(mip, face, bytes.data(), bytes.size())) << mip << " " << face;
+        }
+    }
+    // One again: the others keep their contents.
+    auto again = pattern(bytesOf(1), 99);
+    ASSERT_TRUE(cube->upload(1, 4, again.data(), again.size()));
+    for (uint32_t mip = 0; mip < kMips; ++mip) {
+        for (uint32_t face = 0; face < kFaces; ++face) {
+            std::vector<uint8_t> out(bytesOf(mip));
+            ASSERT_TRUE(cube->download(mip, face, out.data(), out.size()));
+            EXPECT_EQ(out, mip == 1 && face == 4 ? again : pattern(bytesOf(mip), seed(mip, face)))
+                << "mip " << mip << ", face " << face;
+        }
+    }
+    EXPECT_FALSE(cube->upload(kMips, 0, again.data(), again.size()));
+    EXPECT_FALSE(cube->upload(0, kFaces, again.data(), again.size()));
+    EXPECT_FALSE(cube->upload(0, 0, again.data(), again.size())) << "too short for mip 0";
+    EXPECT_FALSE(cube->upload(0, 0, nullptr, kBytes));
+}
+
+// upload(0, length, data) takes the mip levels one after the other.
+TEST_P(Uploads, AMipChain) {
+    int usage = static_cast<int>(TextureUsage::textureBinding) | static_cast<int>(TextureUsage::copySrc) |
+                static_cast<int>(TextureUsage::copyDst);
+    if (GetParam()) usage |= static_cast<int>(TextureUsage::renderTarget);
+    auto texture = device->createTexture(TextureType::tt2d, PixelFormat::rgba8unorm, kSide, kSide, 1, 5, 1,
+                                         static_cast<TextureUsage>(usage));
+    ASSERT_NE(texture, nullptr);
+    auto chain = pattern(size_t(16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4, 7);
+    ASSERT_TRUE(texture->upload(0, chain.size(), chain.data()));
+    size_t at = 0;
+    for (uint32_t mip = 0; mip < 5; ++mip) {
+        std::vector<uint8_t> out(size_t(kSide >> mip) * (kSide >> mip) * 4);
+        ASSERT_TRUE(texture->download(mip, 0, out.data(), out.size()));
+        EXPECT_EQ(0, memcmp(out.data(), &chain[at], out.size())) << "mip " << mip;
+        at += out.size();
+    }
+    EXPECT_FALSE(texture->upload(0, 100, chain.data())) << "less than mip 0";
+}
+
+// Rows are block rows, and mips smaller than a block are a whole one.
+TEST_P(Uploads, CompressedMipChain) {
+    if (GetParam()) GTEST_SKIP() << "not renderable";
+    const auto usage = static_cast<TextureUsage>(static_cast<int>(TextureUsage::textureBinding) |
+                                                 static_cast<int>(TextureUsage::copySrc) | static_cast<int>(TextureUsage::copyDst));
+    const auto features = device->getFeatures();
+    PixelFormat format;
+    if (features.count(Feature::bcTextureCompression)) format = PixelFormat::bc1_rgba_unorm;
+    else if (features.count(Feature::etc2TextureCompression)) format = PixelFormat::etc2_rgb8unorm;
+    else GTEST_SKIP() << "no compressed formats of 8 bytes per block";
+    auto texture = device->createTexture(TextureType::tt2d, format, 16, 16, 1, 5, 1, usage);
+    ASSERT_NE(texture, nullptr);
+    auto chain = pattern(size_t(16 + 4 + 1 + 1 + 1) * 8, 3);
+    ASSERT_TRUE(texture->upload(0, chain.size(), chain.data()));
+    ASSERT_TRUE(texture->upload(1, 0, &chain[16 * 8], 4 * 8));
+    ASSERT_TRUE(texture->upload(4, 0, &chain[22 * 8], 8));
+    auto staging = device->createBuffer(1024, static_cast<BufferUsage>(static_cast<int>(BufferUsage::copyDst) |
+                                                                       static_cast<int>(BufferUsage::mapRead)));
+    auto encoder = device->createCommandEncoder();
+    ASSERT_TRUE(staging && encoder);
+    encoder->copyTextureToBuffer(texture, 0, 0, staging, 0, 256);
+    device->submit(encoder->finish());
+    std::vector<uint8_t> out(1024);
+    ASSERT_TRUE(staging->download(0, out.size(), out.data()));
+    for (int row = 0; row < 4; ++row) EXPECT_EQ(0, memcmp(&out[row * 256], &chain[row * 32], 32)) << "block row " << row;
+}
+
+// A buffer the GPU copies into, and reads and copies into again, in one
+// command buffer; of every kind, as they live in different memory.
+TEST(UploadBuffers, CopiedIntoAndReadInOneCommandBuffer) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    resetValidationErrorCount();
+    for (auto kind : {BufferUsage::vertex, BufferUsage::index, BufferUsage::uniform, BufferUsage::indirect, BufferUsage::storage}) {
+        const auto usage = static_cast<BufferUsage>(static_cast<int>(kind) | static_cast<int>(BufferUsage::copySrc) |
+                                                    static_cast<int>(BufferUsage::copyDst));
+        auto one = pattern(1024, 1), two = pattern(1024, 2);
+        auto a = device->createBuffer(1024, usage, one.data());
+        auto b = device->createBuffer(1024, usage);
+        ASSERT_TRUE(a && b);
+        ASSERT_TRUE(b->upload(0, 1024, two.data()));
+        auto readback = device->createBuffer(4096, static_cast<BufferUsage>(static_cast<int>(BufferUsage::copyDst) |
+                                                                            static_cast<int>(BufferUsage::mapRead)));
+        auto encoder = device->createCommandEncoder();
+        ASSERT_TRUE(readback && encoder);
+        encoder->copyBufferToBuffer(b, 0, readback, 0, 1024);     // two
+        encoder->copyBufferToBuffer(a, 0, b, 0, 1024);
+        encoder->copyBufferToBuffer(b, 0, readback, 1024, 1024);  // one
+        encoder->clearBuffer(a, 512, 512);
+        encoder->copyBufferToBuffer(a, 0, readback, 2048, 1024);  // one, then zeros
+        encoder->copyBufferToBuffer(b, 0, a, 0, 1024);
+        encoder->copyBufferToBuffer(a, 0, readback, 3072, 1024);  // one
+        device->submit(encoder->finish());
+        std::vector<uint8_t> out(4096), expected = two;
+        expected.insert(expected.end(), one.begin(), one.end());
+        expected.insert(expected.end(), one.begin(), one.begin() + 512);
+        expected.insert(expected.end(), 512, 0);
+        expected.insert(expected.end(), one.begin(), one.end());
+        ASSERT_TRUE(readback->download(0, out.size(), out.data()));
+        EXPECT_TRUE(out == expected) << "usage " << static_cast<int>(kind);
+    }
+    device->waitForIdle();
+    EXPECT_EQ(validationErrorCount(), 0u);
+}
 
 INSTANTIATE_TEST_SUITE_P(Textures, Uploads, ::testing::Bool(),
                          [](const auto& info) { return info.param ? "GpuWritten" : "Sampled"; });

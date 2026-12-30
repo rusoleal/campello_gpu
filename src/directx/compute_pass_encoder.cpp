@@ -32,6 +32,7 @@ void ComputePassEncoder::dispatchWorkgroupsIndirect(
     auto* bh = static_cast<BufferHandle*>(indirectBuffer->native);
     h->deviceData->ensureDispatchCommandSignature();
     if (!h->deviceData->dispatchCmdSig) return;
+    h->bufferStates->read(bh, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     h->cmdList->ExecuteIndirect(h->deviceData->dispatchCmdSig, 1,
                                  bh->resource, indirectOffset, nullptr, 0);
 }

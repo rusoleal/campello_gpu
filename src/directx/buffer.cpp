@@ -21,7 +21,7 @@ Buffer::~Buffer() {
         // Released, or kept for the next buffer of its size, once the GPU can
         // no longer be using it (DeviceData::deferRelease()).
         if (h->mapped && !h->reuseCapacity) h->resource->Unmap(0, nullptr);
-        if (h->deviceData) h->deviceData->deferRelease(h->resource, {h->resource, h->mapped, h->reuseCapacity});
+        if (h->deviceData) h->deviceData->deferRelease(h->resource, {h->resource, h->mapped, h->memory, h->reuseCapacity});
         else h->resource->Release();
     }
     delete h;
@@ -42,14 +42,15 @@ bool Buffer::upload(uint64_t offset, uint64_t length, void* data) {
         std::memcpy(static_cast<uint8_t*>(h->mapped) + offset, data, length);
         return true;
     }
-    // A default-heap (storage) buffer isn't CPU-visible: copied into on the
-    // GPU, from a staging buffer, as Texture::upload() does. It's in COMMON
-    // (Device::createBuffer()), which promotes to COPY_DEST.
+    // In the GPU's memory: copied into from a staging buffer, as
+    // Texture::upload() does. It's in COMMON (Device::createBuffer()), which
+    // promotes to COPY_DEST; back to it, as more copies may follow.
     if (h->isReadback || !h->deviceData) return false;
     return h->deviceData->upload(length,
-        [&](void* staging) { std::memcpy(staging, data, length); },
-        [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging) {
-            list->CopyBufferRegion(h->resource, offset, staging, 0, length);
+        [&](uint8_t* staging) { std::memcpy(staging, data, length); },
+        [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, UINT64 stagingOffset) {
+            list->CopyBufferRegion(h->resource, offset, staging, stagingOffset, length);
+            BufferStates::barrier(list, h->resource, D3D12_RESOURCE_STATE_COPY_DEST);
         });
 }
 

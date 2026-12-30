@@ -45,6 +45,7 @@
 #include "surface_handle.hpp"
 #include "command_encoder_handle.hpp"
 #include "common.hpp"
+#include "../common/texture_layout.hpp"
 
 using namespace systems::leal::campello_gpu;
 
@@ -1561,7 +1562,8 @@ std::shared_ptr<Texture> Device::createTexture(
     auto toReturn = new TextureHandle();
     toReturn->device         = deviceData->device;
     toReturn->physicalDevice = deviceData->physicalDevice;
-    toReturn->uploadSize     = bufferSize;
+    for (const auto& m : detail::mipsIn(UINT64_MAX, pixelFormat, width, height, extDepth, mipLevels))
+        toReturn->uploadSize += m.bytes;
     toReturn->image          = image;
     toReturn->imageMemory    = imageMemory;
     toReturn->defaultView    = defaultView;
@@ -1994,7 +1996,25 @@ VulkanBufferHandle *systems::leal::campello_gpu::createBufferHandle(DeviceData *
     allocInfo.allocationSize = bufferRequirements.size;
     allocInfo.memoryTypeIndex = memoryType;
     VkDeviceMemory memoryHandle;
-    if (vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle) != VK_SUCCESS)
+    VkResult allocated = vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle);
+    // On a discrete GPU, the device-local memory the CPU sees can be a small
+    // window (256 MB without resizable BAR), and device-local memory runs out
+    // before the system's: any other type the buffer can use, in that order.
+    for (const VkMemoryPropertyFlags wanted : {(VkMemoryPropertyFlags)VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                               (VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)}) {
+        const uint32_t failedHeap = memProperties.memoryTypes[memoryType].heapIndex;
+        for (uint32_t i = 0; i < memProperties.memoryTypeCount && allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY; ++i) {
+            const VkMemoryType& type = memProperties.memoryTypes[i];
+            if (!(bufferRequirements.memoryTypeBits & (1u << i)) || type.heapIndex == failedHeap ||
+                (type.propertyFlags & wanted) != wanted ||
+                (needsHostVisible && !(type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) continue;
+            allocInfo.memoryTypeIndex = i;
+            allocated = vkAllocateMemory(deviceData->device, &allocInfo, nullptr, &memoryHandle);
+            if (allocated == VK_SUCCESS) memoryType = i;
+        }
+    }
+    if (allocated != VK_SUCCESS)
     {
         vkDestroyBuffer(deviceData->device, bufferHandle, nullptr);
         return nullptr;

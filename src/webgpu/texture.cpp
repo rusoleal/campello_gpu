@@ -4,6 +4,7 @@
 #include "texture_handle.hpp"
 #include "texture_view_handle.hpp"
 #include "common.hpp"
+#include "../common/texture_layout.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -71,58 +72,55 @@ std::shared_ptr<TextureView> Texture::createView(
     return result;
 }
 
+static void writeMip(TextureHandle* handle, const detail::MipLayout& m, uint32_t mip, uint32_t layer, const void* data) {
+    WGPUTexelCopyTextureInfo dst{};
+    dst.texture = handle->texture;
+    dst.mipLevel = mip;
+    dst.origin = { 0, 0, layer };
+    dst.aspect = WGPUTextureAspect_All;
+
+    WGPUTexelCopyBufferLayout layout{};
+    layout.offset = 0;
+    layout.bytesPerRow = static_cast<uint32_t>(m.bytesPerRow);
+    layout.rowsPerImage = m.blockRows;
+
+    // Compressed: whole blocks (a 2x2 or 1x1 mip of a 4x4 format is one
+    // block); WebGPU rejects a copy size that isn't a multiple of the block.
+    WGPUExtent3D extent{};
+    extent.width = (m.width + m.blockWidth - 1) / m.blockWidth * m.blockWidth;
+    extent.height = m.blockRows * m.blockHeight;
+    extent.depthOrArrayLayers = m.depth;
+    wgpuQueueWriteTexture(handle->deviceData->queue, &dst, data, m.bytes, &layout, &extent);
+}
+
+static uint32_t depthOf(const TextureHandle* h) { return h->textureType == TextureType::tt3d ? h->depth : 1; }
+
 bool Texture::upload(uint64_t offset, uint64_t length, void* data) {
     auto* handle = static_cast<TextureHandle*>(native);
-    if (!handle->deviceData || !handle->deviceData->queue) return false;
-
-    bool compressed = isCompressedFormat(handle->pixelFormat);
-    auto blockDim = compressed ? getPixelFormatBlockDimensions(handle->pixelFormat)
-                               : PixelFormatBlockDimensions{1, 1};
-    uint32_t blockBytes = compressed ? getPixelFormatBlockBytes(handle->pixelFormat)
-                                     : getPixelFormatSize(handle->pixelFormat) / 8;
-
-    uint64_t bufOffset = offset;
-    uint32_t w = handle->width;
-    uint32_t h = handle->height;
-    uint32_t d = handle->depth;
-
-    for (uint32_t mip = 0; mip < handle->mipLevels; mip++) {
-        uint32_t blocksX = (w + blockDim.width - 1) / blockDim.width;
-        uint32_t blocksY = (h + blockDim.height - 1) / blockDim.height;
-        uint64_t mipSize = static_cast<uint64_t>(blocksX) * blocksY * d * blockBytes;
-        if (bufOffset + mipSize > offset + length) break;
-
-        WGPUTexelCopyTextureInfo dst{};
-        dst.texture = handle->texture;
-        dst.mipLevel = mip;
-        dst.origin = { 0, 0, 0 };
-        dst.aspect = WGPUTextureAspect_All;
-
-        // The data pointer below already starts at this mip: the layout's
-        // offset is relative to it (it used to repeat bufOffset, so every mip
-        // after the first was read past the end: "Data offset is too large").
-        WGPUTexelCopyBufferLayout layout{};
-        layout.offset = 0;
-        layout.bytesPerRow = blocksX * blockBytes;
-        layout.rowsPerImage = blocksY;
-
-        // Compressed: whole blocks (a 2x2 or 1x1 mip of a 4x4 format is one
-        // block); WebGPU rejects a copy size that isn't a multiple of the block.
-        WGPUExtent3D extent{};
-        extent.width = blocksX * blockDim.width;
-        extent.height = blocksY * blockDim.height;
-        extent.depthOrArrayLayers = d;
-
-        wgpuQueueWriteTexture(handle->deviceData->queue, &dst,
-                              static_cast<uint8_t*>(data) + bufOffset, mipSize,
-                              &layout, &extent);
-
-        bufOffset += mipSize;
-        if (w > 1) w /= 2;
-        if (h > 1) h /= 2;
-        if (d > 1) d /= 2;
+    if (!data || !handle->deviceData || !handle->deviceData->queue) return false;
+    const auto mips = detail::mipsIn(length, handle->pixelFormat, handle->width, handle->height, depthOf(handle),
+                                     handle->mipLevels);
+    auto* bytes = static_cast<const uint8_t*>(data) + offset;
+    for (uint32_t mip = 0; mip < mips.size(); ++mip) {
+        writeMip(handle, mips[mip], mip, 0, bytes);
+        bytes += mips[mip].bytes;
     }
+    return !mips.empty();
+}
 
+// As created (Device::createTexture()): cubes always have six.
+static uint32_t layersOf(const TextureHandle* h) {
+    if (h->textureType == TextureType::ttCube) return 6;
+    return h->textureType == TextureType::tt3d ? 1 : std::max(1u, h->depth);
+}
+
+bool Texture::upload(uint32_t mipLevel, uint32_t arrayLayer, const void* data, uint64_t length) {
+    auto* handle = static_cast<TextureHandle*>(native);
+    if (!data || !handle->deviceData || !handle->deviceData->queue || mipLevel >= handle->mipLevels ||
+        arrayLayer >= layersOf(handle)) return false;
+    const auto mip = detail::mipLayout(handle->pixelFormat, handle->width, handle->height, depthOf(handle), mipLevel);
+    if (mip.bytes == 0 || length < mip.bytes) return false;
+    writeMip(handle, mip, mipLevel, arrayLayer, data);
     return true;
 }
 
