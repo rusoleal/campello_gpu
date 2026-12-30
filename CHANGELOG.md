@@ -2,7 +2,9 @@
 
 All notable changes to campello_gpu are documented here.
 
-## [1.2.0] - unreleased
+## [1.2.0] - 2026-12-30
+
+**Not run on a discrete GPU yet:** the copy queue and Direct3D 12's use of video memory were only forced on in tests on integrated GPUs, and Vulkan's hand-over between queue families hasn't run at all. If `uploadAsync()` misbehaves on one, `CAMPELLO_GPU_COPY_QUEUE=0` turns the copy queue off.
 
 ### Added
 - **`Texture::upload(mipLevel, arrayLayer, data, length)`** writes one mip level of one array layer or cube face, on every backend.
