@@ -253,6 +253,18 @@ inline bool supportsDepth24Stencil8(MTL::Device *device) {
 #endif
 }
 
+/// Cube array textures: every Mac, and Apple GPUs from the A11 on.
+/// Not asked on a Mac: the virtual GPU of hosted macOS runners has them but
+/// reports neither family.
+inline bool supportsCubeArrays(MTL::Device *device) {
+#if TARGET_OS_IPHONE
+    return device->supportsFamily(MTL::GPUFamilyApple4) || device->supportsFamily(MTL::GPUFamilyMac2);
+#else
+    (void)device;
+    return true;
+#endif
+}
+
 inline MTL::PixelFormat toMTLPixelFormat(MTL::Device *device, PixelFormat format) {
     if (format == PixelFormat::depth24plus_stencil8 && device && !supportsDepth24Stencil8(device)) {
         return MTL::PixelFormatDepth32Float_Stencil8;

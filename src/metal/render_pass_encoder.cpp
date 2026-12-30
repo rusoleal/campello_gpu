@@ -76,6 +76,7 @@ void RenderPassEncoder::draw(uint32_t vertexCount, uint32_t instanceCount,
                              uint32_t firstVertex, uint32_t firstInstance) {
     auto *data = static_cast<MetalRenderEncoderData *>(native);
     auto *enc = data->encoder;
+    if (!data->currentPipelineState) return;  // crashes an Apple GPU's driver
     enc->drawPrimitives(
         data->currentPrimitiveType,
         firstVertex, vertexCount, instanceCount, firstInstance);
@@ -85,7 +86,7 @@ void RenderPassEncoder::drawIndexed(uint32_t indexCount, uint32_t instanceCount,
                                     uint32_t firstVertex, uint32_t baseVertex,
                                     uint32_t firstInstance) {
     auto *data = static_cast<MetalRenderEncoderData *>(native);
-    if (!data->indexBuffer) return;
+    if (!data->indexBuffer || !data->currentPipelineState) return;
     data->encoder->drawIndexedPrimitives(
         data->currentPrimitiveType,
         indexCount,
@@ -100,6 +101,7 @@ void RenderPassEncoder::drawIndexed(uint32_t indexCount, uint32_t instanceCount,
 void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer, uint64_t indirectOffset) {
     auto *data = static_cast<MetalRenderEncoderData *>(native);
     auto *enc = data->encoder;
+    if (!data->currentPipelineState) return;
     auto *bufHandle = static_cast<MetalBufferHandle *>(indirectBuffer->native);
     enc->drawPrimitives(
         data->currentPrimitiveType,
@@ -109,7 +111,7 @@ void RenderPassEncoder::drawIndirect(std::shared_ptr<Buffer> indirectBuffer, uin
 
 void RenderPassEncoder::drawIndexedIndirect(std::shared_ptr<Buffer> indirectBuffer, uint64_t indirectOffset) {
     auto *data = static_cast<MetalRenderEncoderData *>(native);
-    if (!data->indexBuffer) return;
+    if (!data->indexBuffer || !data->currentPipelineState) return;
     auto *bufHandle = static_cast<MetalBufferHandle *>(indirectBuffer->native);
     data->encoder->drawIndexedPrimitives(
         data->currentPrimitiveType,
