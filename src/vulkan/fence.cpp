@@ -45,18 +45,28 @@ static bool refused(void *native) {
 
 bool Fence::didFail() const {
     if (native == nullptr) return false;
-    // Vulkan has no per-submission failure status the way Metal's
-    // MTLCommandBuffer::status() does -- VK_ERROR_DEVICE_LOST means the whole
-    // VkDevice (not just this fence's submission) is gone and must be
-    // recreated. Besides that, only a submission the driver refused is known.
     if (refused(native)) return true;
-    const auto fence = current(native);
-    return fence && fence->status() == VK_ERROR_DEVICE_LOST;
+    auto *data = static_cast<VulkanFenceData *>(native);
+    std::shared_ptr<Recycler::Fence>  fence;
+    std::shared_ptr<Recycler::Timing> timing;
+    {
+        std::lock_guard<std::mutex> lock(data->mutex);
+        fence  = data->fence;
+        timing = data->timing;
+    }
+    if (!fence) return false;
+    // Vulkan has no status per submission the way Metal's MTLCommandBuffer::status()
+    // does: VK_ERROR_DEVICE_LOST means that the whole VkDevice is gone and must be
+    // recreated. Some drivers don't even say that here, only on the next submission.
+    const VkResult status = fence->status();
+    if (status == VK_SUCCESS && timing && !timing->finished()) fence->owner->lost = true;
+    return fence->owner->lost;
 }
 
 std::string Fence::failureReason() const {
     if (!didFail()) return {};
-    if (refused(native)) return "vkQueueSubmit failed: the driver refused the submission";
+    const auto fence = current(native);
+    if (!fence) return "vkQueueSubmit failed: the driver refused the submission, or the device was lost before it";
     return "VK_ERROR_DEVICE_LOST: the Vulkan device was lost (GPU hang/TDR, "
            "driver crash, or hardware fault); this VkDevice and all resources "
            "created from it are unusable and must be destroyed and recreated.";

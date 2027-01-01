@@ -582,6 +582,8 @@ namespace systems::leal::campello_gpu {
         std::mutex mutex;  // submit() replaces the fence while another thread may ask
         /// Of the last submission; null (before the first) counts as signaled.
         std::shared_ptr<Recycler::Fence> fence;
+        /// Of the same submission, to tell whether it got to its end; null without timestamps.
+        std::shared_ptr<Recycler::Timing> timing;
         /// The driver refused the last submission: nothing to wait for.
         bool refused = false;
     };

@@ -29,10 +29,12 @@ namespace systems::leal::campello_gpu {
             ~Fence() { owner->giveBack(owner->idleFences, fence); }
             /// VK_SUCCESS, VK_NOT_READY / VK_TIMEOUT or VK_ERROR_DEVICE_LOST.
             VkResult status() const {
-                return owner->closed ? VK_SUCCESS : vkGetFenceStatus(owner->device, fence);
+                return owner->closed ? VK_SUCCESS : owner->noteLoss(vkGetFenceStatus(owner->device, fence));
             }
             VkResult wait(uint64_t timeoutNs) const {
-                return owner->closed ? VK_SUCCESS : vkWaitForFences(owner->device, 1, &fence, VK_TRUE, timeoutNs);
+                return owner->closed
+                    ? VK_SUCCESS
+                    : owner->noteLoss(vkWaitForFences(owner->device, 1, &fence, VK_TRUE, timeoutNs));
             }
         };
         /// The two timestamps around a command buffer.
@@ -42,6 +44,15 @@ namespace systems::leal::campello_gpu {
             Timing(std::shared_ptr<Recycler> o, VkQueryPool p) : owner(std::move(o)), pool(p) {}
             Timing(const Timing&) = delete;
             ~Timing() { owner->giveBack(owner->idleTimings, pool); }
+            /// Once its fence is signaled: whether the GPU got to the end of the command
+            /// buffer. Adreno signals the fence of work that it stopped for taking too long,
+            /// without an error; only the time at the end is missing.
+            bool finished() const {
+                if (owner->closed) return true;
+                uint64_t end = 0;
+                return vkGetQueryPoolResults(owner->device, pool, 1, 1, sizeof(end), &end, sizeof(end),
+                                             VK_QUERY_RESULT_64_BIT) != VK_NOT_READY;
+            }
         };
 
         /// A command buffer with its own pool. Resetting the pool keeps the
@@ -60,6 +71,13 @@ namespace systems::leal::campello_gpu {
         };
 
         Recycler(VkDevice d, uint32_t family) : device(d), queueFamily(family) {}
+
+        /// The device doesn't come back from it, but a driver may say it only once.
+        std::atomic<bool> lost{false};
+        VkResult noteLoss(VkResult result) {
+            if (result == VK_ERROR_DEVICE_LOST) lost = true;
+            return result;
+        }
 
         /// Ready to begin. Null when out of memory.
         std::shared_ptr<Commands> commands() {

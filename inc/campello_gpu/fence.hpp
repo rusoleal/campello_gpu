@@ -60,7 +60,8 @@ namespace systems::leal::campello_gpu
          *   `MTLCommandBuffer::status()`) while the device and other
          *   in-flight/future submissions keep working normally.
          * - Vulkan and DirectX have no equivalent per-submission status; they
-         *   detect whole-*device* loss instead (`VK_ERROR_DEVICE_LOST`, and
+         *   detect whole-*device* loss instead (`VK_ERROR_DEVICE_LOST`, or
+         *   work that never got to its end although its fence is signaled; and
          *   D3D12's `GetDeviceRemovedReason()` respectively). A true result on
          *   these backends means the entire device -- not just this fence's
          *   submission -- is gone and must be destroyed and recreated; every
