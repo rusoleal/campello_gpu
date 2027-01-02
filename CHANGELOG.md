@@ -4,6 +4,8 @@ All notable changes to campello_gpu are documented here.
 
 ## [Unreleased]
 
+## [1.2.1] - 2027-01-02
+
 ### Fixed
 - **Vulkan: work that the driver stopped counted as done.** Android's drivers stop work that keeps the GPU for about two seconds. On Adreno its fence is signaled as if it had finished, and `Fence::didFail()` was false; only the next submission failed, and not even that was told to its fence, whose `wait()` returned false. Now `didFail()` is true for both, and for the device's other fences from then on.
 - **Vulkan: the dispatches of a compute pass weren't ordered**, so one could read a buffer before the one that fills it had finished. Each now waits for those before it, as on Metal and the web.
