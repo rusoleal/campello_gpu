@@ -106,8 +106,10 @@ BufferUsage operator|(BufferUsage a, BufferUsage b) {
     return static_cast<BufferUsage>(static_cast<int>(a) | static_cast<int>(b));
 }
 
-// Runs the dispatch; waitWithFence picks how the submit is waited on.
-std::vector<uint32_t> runDispatch(const std::shared_ptr<Device>& device, bool waitWithFence) {
+// Runs `steps` dispatches in one pass, each on what the one before it wrote;
+// waitWithFence picks how the submit is waited on.
+std::vector<uint32_t> runDispatch(const std::shared_ptr<Device>& device, bool waitWithFence,
+                                  uint32_t count = kCount, int steps = 1) {
     auto module = device->createShaderModule(reinterpret_cast<const uint8_t*>(kComputeSpirv),
                                              sizeof(kComputeSpirv));
     EXPECT_NE(module, nullptr);
@@ -134,12 +136,12 @@ std::vector<uint32_t> runDispatch(const std::shared_ptr<Device>& device, bool wa
     EXPECT_NE(pipeline, nullptr);
     if (!pipeline) return {};
 
-    Params params{kCount, 5, 0, 0};
-    std::vector<uint32_t> inputs(kCount);
-    for (uint32_t i = 0; i < kCount; ++i) inputs[i] = i;
-    const uint64_t bytes = kCount * sizeof(uint32_t);
+    Params params{count, 5, 0, 0};
+    std::vector<uint32_t> inputs(count);
+    for (uint32_t i = 0; i < count; ++i) inputs[i] = i;
+    const uint64_t bytes = count * sizeof(uint32_t);
     auto paramBuffer = device->createBuffer(sizeof(Params), BufferUsage::uniform, &params);
-    auto inputBuffer = device->createBuffer(bytes, BufferUsage::storage, inputs.data());
+    auto inputBuffer = device->createBuffer(bytes, BufferUsage::storage | BufferUsage::copySrc, inputs.data());
     auto outputBuffer = device->createBuffer(bytes, BufferUsage::storage | BufferUsage::copySrc);
     auto readback = device->createBuffer(bytes, BufferUsage::copyDst | BufferUsage::mapRead);
     EXPECT_TRUE(paramBuffer && inputBuffer && outputBuffer && readback);
@@ -153,16 +155,24 @@ std::vector<uint32_t> runDispatch(const std::shared_ptr<Device>& device, bool wa
         {2, BufferBinding{outputBuffer, 0, bytes}},
     };
     auto bindGroup = device->createBindGroup(groupDesc);
-    EXPECT_NE(bindGroup, nullptr);
-    if (!bindGroup) return {};
+    groupDesc.entries = {
+        {0, BufferBinding{paramBuffer, 0, sizeof(Params)}},
+        {1, BufferBinding{outputBuffer, 0, bytes}},
+        {2, BufferBinding{inputBuffer, 0, bytes}},
+    };
+    auto backwards = device->createBindGroup(groupDesc);
+    EXPECT_TRUE(bindGroup && backwards);
+    if (!bindGroup || !backwards) return {};
 
     auto encoder = device->createCommandEncoder();
     auto pass = encoder->beginComputePass();
     pass->setPipeline(pipeline);
-    pass->setBindGroup(0, bindGroup, {}, 0, 0);
-    pass->dispatchWorkgroups(kCount, 1, 1);
+    for (int step = 0; step < steps; ++step) {
+        pass->setBindGroup(0, step % 2 == 0 ? bindGroup : backwards, {}, 0, 0);
+        pass->dispatchWorkgroups(count, 1, 1);
+    }
     pass->end();
-    encoder->copyBufferToBuffer(outputBuffer, 0, readback, 0, bytes);
+    encoder->copyBufferToBuffer(steps % 2 == 1 ? outputBuffer : inputBuffer, 0, readback, 0, bytes);
     auto commands = encoder->finish();
     if (waitWithFence) {
         auto fence = device->createFence();
@@ -173,7 +183,7 @@ std::vector<uint32_t> runDispatch(const std::shared_ptr<Device>& device, bool wa
         device->waitForIdle();
     }
 
-    std::vector<uint32_t> out(kCount, 0xdeadbeef);
+    std::vector<uint32_t> out(count, 0xdeadbeef);
     EXPECT_TRUE(readback->download(0, bytes, out.data()));
     return out;
 }
@@ -197,6 +207,21 @@ TEST(ComputeDispatch, WritesStorageBufferWaitedWithWaitForIdle) {
     auto device = Device::createDefaultDevice(nullptr);
     if (!device) GTEST_SKIP() << "No device on this platform";
     expectResults(runDispatch(device, false));
+}
+
+TEST(ComputeDispatch, EachDispatchOfAPassSeesTheLastOne) {
+    auto device = Device::createDefaultDevice(nullptr);
+    if (!device) GTEST_SKIP() << "No device on this platform";
+    // Enough of them that a dispatch which doesn't wait starts before the last one ends.
+    constexpr uint32_t count = 65535;
+    constexpr int steps = 50;
+    const std::vector<uint32_t> out = runDispatch(device, true, count, steps);
+    ASSERT_EQ(out.size(), count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t expected = i;
+        for (int step = 0; step < steps; ++step) expected = expected * 2 + 5;
+        ASSERT_EQ(out[i], expected) << "element " << i;
+    }
 }
 
 namespace {
