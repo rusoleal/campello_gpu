@@ -34,6 +34,23 @@ namespace {
         vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
         t->currentLayout = to;
     }
+
+    // Before each dispatch: it sees what the earlier ones of the pass wrote, and doesn't
+    // overwrite what they still read. Metal and WebGPU order them on their own.
+    void waitForDispatches(ComputePassEncoderHandle* data) {
+        if (data->dispatched) {
+            VkMemoryBarrier barrier{};
+            barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                    VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            vkCmdPipelineBarrier(data->commandBuffer,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        }
+        data->dispatched = true;
+    }
 }
 
 ComputePassEncoder::ComputePassEncoder(void *pd) {
@@ -66,6 +83,7 @@ void ComputePassEncoder::dispatchWorkgroups(uint64_t workgroupCountX,
     // when recording without a bound pipeline. Guard it the same way setBindGroup()
     // already guards on pipelineLayout below.
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
+    waitForDispatches(data);
     vkCmdDispatch(data->commandBuffer,
                   static_cast<uint32_t>(workgroupCountX),
                   static_cast<uint32_t>(workgroupCountY),
@@ -77,6 +95,7 @@ void ComputePassEncoder::dispatchWorkgroupsIndirect(std::shared_ptr<Buffer> indi
     auto data   = (ComputePassEncoderHandle *)native;
     if (data->pipelineLayout == VK_NULL_HANDLE) return;
     auto bufHandle = (VulkanBufferHandle *)indirectBuffer->native;
+    waitForDispatches(data);
     vkCmdDispatchIndirect(data->commandBuffer, bufHandle->buffer, indirectOffset);
 }
 

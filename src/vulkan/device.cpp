@@ -3916,11 +3916,12 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
     const std::shared_ptr<Recycler::Fence> done = deviceData->recycler->fence();
     auto tellCaller = [&](VkResult result) {
         if (!fenceData) return;
-        // Refused: it never signals, so there is nothing to wait for. A lost
-        // device says so itself.
+        // Refused, also by a lost device: it never signals, so there is nothing to
+        // wait for.
         std::lock_guard<std::mutex> lock(fenceData->mutex);
-        fenceData->refused = result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST;
+        fenceData->refused = result != VK_SUCCESS;
         fenceData->fence   = fenceData->refused ? nullptr : done;
+        fenceData->timing  = fenceData->refused ? nullptr : cbHandle->timing;
     };
     {
         std::unique_lock<std::mutex> queueLock(deviceData->gpu_mutex);
@@ -3936,6 +3937,7 @@ void Device::submit(std::shared_ptr<CommandBuffer> commandBuffer,
         const VkResult submitResult = done
             ? vkQueueSubmit(deviceData->graphicsQueue, uploads ? 2 : 1, uploads ? batches : batches + 1, done->fence)
             : VK_ERROR_OUT_OF_HOST_MEMORY;
+        deviceData->recycler->noteLoss(submitResult);
         tellCaller(submitResult);
         if (submitResult != VK_SUCCESS) {
             deviceData->transfers.submitFailed();
